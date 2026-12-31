@@ -1,0 +1,21 @@
+[project]
+name = "poker-replayer"
+version = "0.1.0"
+description = "6-max NLHE replay and board-texture analytics engine on PHH datasets"
+readme = "SPEC.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pokerkit>=0.5.0",
+    "duckdb>=1.0.0",
+    "streamlit>=1.36.0",
+    "pandas>=2.2.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
