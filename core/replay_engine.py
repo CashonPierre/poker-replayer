@@ -19,11 +19,12 @@ class ReplayStep:
     index: int
     street: str
     actor_seat: int | None
-    action_type: str  # DEAL_HOLE, DEAL_BOARD, FOLD, CHECK, CALL, BET, RAISE, ALL_IN
+    action_type: str  # DEAL_HOLE, DEAL_BOARD, FOLD, CHECK, CALL, BET, RAISE, ALL_IN, SHOWDOWN, OTHER
     amount: float
     pot_before: float
     sizing_bucket: str | None
     raw_action: str
+    delta: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -72,30 +73,47 @@ def _normalize_action_kind(raw: str) -> tuple[str, float, bool]:
         is_all_in = "allin" in s.lower()
         return ("BET_RAISE", amt, is_all_in)
 
-    m_cc = re.match(r"^p(\d+)\s+cc", s)
+    m_cc = re.match(r"^p(\d+)\s+cc\b", s)
     if m_cc:
         return ("CALL_CHECK", 0.0, False)
 
-    m_fold = re.match(r"^p(\d+)\s+fold", s)
+    m_fold = re.match(r"^p(\d+)\s+(?:f|fold)\b", s)
     if m_fold:
         return ("FOLD", 0.0, False)
+
+    m_sm = re.match(r"^p(\d+)\s+sm\b", s)
+    if m_sm:
+        return ("SHOWDOWN", 0.0, False)
 
     return ("OTHER", 0.0, False)
 
 
-def build_replay_steps(actions: list[str], initial_pot: float = 0.0) -> list[ReplayStep]:
+def build_replay_steps(
+    actions: list[str],
+    initial_pot: float = 0.0,
+    initial_committed: dict[int, float] | None = None,
+    starting_stacks: list[float] | None = None,
+    default_stack: float = 10000.0,
+) -> list[ReplayStep]:
     """Convert raw PHH action strings into a deterministic street-by-street timeline."""
     street_idx = 0
     pot = float(initial_pot)
-    committed: dict[int, float] = {}
+    committed: dict[int, float] = dict(initial_committed) if initial_committed else {}
+    total_committed: dict[int, float] = dict(committed)
     steps: list[ReplayStep] = []
+
+    def _seat_stack(seat: int | None) -> float:
+        if seat is None:
+            return default_stack
+        if starting_stacks and 1 <= seat <= len(starting_stacks):
+            return float(starting_stacks[seat - 1])
+        return default_stack
 
     for idx, raw in enumerate(actions):
         street = STREETS[min(street_idx, len(STREETS) - 1)]
         kind, amt, is_all_in = _normalize_action_kind(raw)
 
         if kind == "DEAL_BOARD":
-            # Reset per-street commitments when a new board street is dealt
             committed.clear()
             steps.append(
                 ReplayStep(
@@ -107,6 +125,7 @@ def build_replay_steps(actions: list[str], initial_pot: float = 0.0) -> list[Rep
                     pot_before=pot,
                     sizing_bucket=None,
                     raw_action=raw,
+                    delta=0.0,
                 )
             )
             street_idx = min(street_idx + 1, len(STREETS) - 1)
@@ -123,6 +142,7 @@ def build_replay_steps(actions: list[str], initial_pot: float = 0.0) -> list[Rep
                     pot_before=pot,
                     sizing_bucket=None,
                     raw_action=raw,
+                    delta=0.0,
                 )
             )
             continue
@@ -130,9 +150,13 @@ def build_replay_steps(actions: list[str], initial_pot: float = 0.0) -> list[Rep
         m_seat = re.match(r"^p(\d+)\s+", raw.strip())
         seat = int(m_seat.group(1)) if m_seat else None
         pot_before = pot
+        step_delta = 0.0
 
         if kind == "FOLD":
             action_type = "FOLD"
+            bucket = None
+        elif kind == "SHOWDOWN":
+            action_type = "SHOWDOWN"
             bucket = None
         elif kind == "CALL_CHECK":
             prev_max = max(committed.values(), default=0.0)
@@ -140,9 +164,11 @@ def build_replay_steps(actions: list[str], initial_pot: float = 0.0) -> list[Rep
             to_call = max(0.0, prev_max - prev_seat)
             if to_call > 0:
                 action_type = "CALL"
+                step_delta = to_call
                 pot += to_call
                 if seat is not None:
                     committed[seat] = prev_max
+                    total_committed[seat] = total_committed.get(seat, 0.0) + to_call
             else:
                 action_type = "CHECK"
             bucket = None
@@ -150,12 +176,21 @@ def build_replay_steps(actions: list[str], initial_pot: float = 0.0) -> list[Rep
             prev_max = max(committed.values(), default=0.0)
             prev_seat = committed.get(seat, 0.0) if seat is not None else 0.0
             delta = max(0.0, amt - prev_seat)
+            step_delta = delta
             pot += delta
             if seat is not None:
                 committed[seat] = max(prev_max, amt)
-            action_type = "ALL_IN" if is_all_in else ("RAISE" if prev_max > 0 else "BET")
+                total_committed[seat] = total_committed.get(seat, 0.0) + delta
+                shove_all_in = is_all_in or (total_committed[seat] >= _seat_stack(seat))
+            else:
+                shove_all_in = is_all_in
+            action_type = (
+                "ALL_IN"
+                if shove_all_in
+                else ("RAISE" if prev_max > 0 else "BET")
+            )
             bucket = (
-                classify_sizing_bucket(delta, pot_before, is_all_in=is_all_in)
+                classify_sizing_bucket(delta, pot_before, is_all_in=shove_all_in)
                 if street != "PREFLOP"
                 else None
             )
@@ -173,11 +208,11 @@ def build_replay_steps(actions: list[str], initial_pot: float = 0.0) -> list[Rep
                 pot_before=pot_before,
                 sizing_bucket=bucket,
                 raw_action=raw,
+                delta=step_delta,
             )
         )
 
     return steps
-
 
 def grade_divergence(
     user_action_type: str,

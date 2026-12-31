@@ -113,6 +113,65 @@ class TestReplayEngine(unittest.TestCase):
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    def test_real_pluribus_shorthand_actions(self) -> None:
+        actions = [
+            "d dh p1 3cQs",
+            "d dh p2 Kc3s",
+            "d dh p3 AdQh",
+            "d dh p4 6c6s",
+            "d dh p5 5h7c",
+            "d dh p6 Qd2h",
+            "p3 cbr 200",
+            "p4 cbr 625",
+            "p5 f",
+            "p6 f",
+            "p1 f",
+            "p2 f",
+            "p3 cc",
+            "d db 6h5dJc",
+            "p3 cc",
+            "p4 cbr 600",
+            "p3 cc",
+            "p3 sm AdQh",
+            "p4 sm 6c6s",
+        ]
+        steps = build_replay_steps(
+            actions,
+            initial_pot=150.0,
+            initial_committed={1: 50.0, 2: 100.0},
+        )
+        assert steps[6].action_type == "RAISE"   # UTG open-raise over BB
+        assert steps[10].action_type == "FOLD"   # SB 'p1 f'
+        assert steps[12].action_type == "CALL"   # UTG calls 3-bet
+        assert steps[13].pot_before == 1400.0    # 50 + 100 + 625 + 625
+        assert steps[14].action_type == "CHECK"  # Flop check
+        assert steps[15].action_type == "BET"    # Flop c-bet
+        assert steps[17].action_type == "SHOWDOWN"
+
+    def test_stack_aware_all_in_detection(self) -> None:
+        actions = [
+            "d dh p1 AhKh",
+            "d dh p2 QhQd",
+            "p1 cbr 10000",
+        ]
+        steps = build_replay_steps(
+            actions,
+            initial_pot=150.0,
+            initial_committed={1: 50.0, 2: 100.0},
+            starting_stacks=[10000.0, 10000.0],
+        )
+        assert steps[2].action_type == "ALL_IN"
+
+    def test_postflop_raise_uses_delta_for_sizing_bucket(self) -> None:
+        actions = [
+            "d db 2c7d9s",
+            "p2 cbr 300",
+            "p1 cbr 600",
+            "p2 cbr 900",  # p2 already committed 300 -> delta = 600 on pot_before = 1500
+        ]
+        steps = build_replay_steps(actions, initial_pot=600.0)
+        assert steps[3].delta == 600.0
+        assert steps[3].sizing_bucket == "Small"  # 600 / 1500 = 0.40
 
 if __name__ == "__main__":
     unittest.main()

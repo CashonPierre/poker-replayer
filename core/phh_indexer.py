@@ -117,13 +117,13 @@ def _count_players_saw_flop(actions: list[str], num_players: int) -> int:
     for act in actions:
         if act.startswith("d db "):
             break
-        m = re.match(r"^p(\d+)\s+fold", act.strip())
+        m = re.match(r"^p(\d+)\s+(?:f|fold)\b", act.strip())
         if m:
             folded.add(int(m.group(1)))
     return max(0, num_players - len(folded))
 
 
-def parse_phh_file(path: Path) -> IndexedHand:
+def parse_phh_file(path: Path, root_dir: Path | None = None) -> IndexedHand:
     text = path.read_text(encoding="utf-8", errors="replace")
     raw = _parse_simple_phh(text)
 
@@ -146,7 +146,12 @@ def parse_phh_file(path: Path) -> IndexedHand:
         flop_bucket = "NO_FLOP"
         canonical_flop = ""
 
-    hand_id = str(raw.get("hand") or path.stem)
+    raw_hand = str(raw.get("hand") if raw.get("hand") is not None else path.stem)
+    if root_dir is not None:
+        rel = path.relative_to(root_dir)
+        hand_id = rel.with_suffix("").as_posix() if len(rel.parts) > 1 else raw_hand
+    else:
+        hand_id = raw_hand
 
     return IndexedHand(
         hand_id=hand_id,
@@ -205,7 +210,7 @@ def index_phh_directory(
     count = 0
 
     for path in phh_files:
-        hand = parse_phh_file(path)
+        hand = parse_phh_file(path, root_dir=phh_dir)
         con.execute(
             """
             INSERT OR REPLACE INTO hands VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
