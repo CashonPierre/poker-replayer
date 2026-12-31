@@ -7,7 +7,7 @@ requires-python = ">=3.11"
 dependencies = [
     "pokerkit>=0.5.0",
     "duckdb>=1.0.0",
-    "streamlit>=1.36.0",
+    "streamlit>=1.69.0",
     "pandas>=2.2.0",
 ]
 

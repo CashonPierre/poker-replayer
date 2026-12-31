@@ -6,6 +6,7 @@ snap-back continuation, and isolated user_progress.duckdb logging.
 from pathlib import Path
 import unittest
 import shutil
+import tempfile
 
 from core.progress_store import export_decisions_csv, fetch_leak_summary, log_decision
 from core.replay_engine import (
@@ -13,6 +14,8 @@ from core.replay_engine import (
     build_replay_steps,
     classify_sizing_bucket,
     grade_divergence,
+    legal_actions,
+    validate_decision,
 )
 
 
@@ -22,7 +25,6 @@ class TestReplayEngine(unittest.TestCase):
         self.assertEqual(classify_sizing_bucket(66.0, 100.0), "Medium")
         self.assertEqual(classify_sizing_bucket(100.0, 100.0), "Large")
         self.assertEqual(classify_sizing_bucket(150.0, 100.0), "Overbet")
-        self.assertEqual(classify_sizing_bucket(40.0, 100.0, is_all_in=True), "Overbet")
 
     def test_build_replay_steps_and_pot_progression(self):
         actions = [
@@ -171,7 +173,96 @@ class TestReplayEngine(unittest.TestCase):
         ]
         steps = build_replay_steps(actions, initial_pot=600.0)
         assert steps[3].delta == 600.0
-        assert steps[3].sizing_bucket == "Small"  # 600 / 1500 = 0.40
+        assert steps[3].sizing_bucket == "Small"  # 300 on top / (1500 + 300) = 0.17
+
+    def test_raise_size_excludes_the_call(self) -> None:
+        # Raise 600 -> 1800 into 1600: 1200 on top / (1600 + 600) = 0.55, not 1800 / 1600.
+        steps = build_replay_steps(
+            ["d db 2c7d9s", "p1 cbr 600", "p2 cbr 1800"], initial_pot=1000.0
+        )
+        assert steps[2].sizing_bucket == "Medium"
+
+    def test_board_deal_belongs_to_the_new_street(self) -> None:
+        steps = build_replay_steps(["d db 2c7d9s", "d db Ah", "d db Kh"])
+        assert [s.street for s in steps] == ["FLOP", "TURN", "RIVER"]
+
+    def test_all_in_is_bucketed_by_real_size(self) -> None:
+        steps = build_replay_steps(
+            ["d db 2c7d9s", "p1 cbr 500"], initial_pot=1000.0, starting_stacks=[500.0, 500.0]
+        )
+        assert steps[1].action_type == "ALL_IN"
+        assert steps[1].sizing_bucket == "Medium"
+
+    def test_same_raise_to_total_is_a_match(self) -> None:
+        # Hero bet 150, faces 450, and both hero and pro raise to 1150.
+        result = grade_divergence(
+            "RAISE", "RAISE", 1200.0, 1150.0, 1150.0, facing=450.0, committed=150.0
+        )
+        assert result.label == "EXACT_MATCH"
+
+    def test_all_in_grading(self) -> None:
+        def grade(user, pro, user_amt, pro_amt, facing=0.0, **kw):
+            return grade_divergence(user, pro, 1000.0, user_amt, pro_amt, facing=facing, **kw).label
+
+        # Same chips are a match whatever the button is called.
+        assert grade("BET", "ALL_IN", 900, 900, user_all_in=True, pro_all_in=True) == "EXACT_MATCH"
+        # Calling a shove with the whole stack is a call.
+        assert grade("ALL_IN", "CALL", 900, 0, facing=900, user_all_in=True) == "EXACT_MATCH"
+        assert grade("ALL_IN", "FOLD", 900, 0, facing=900, user_all_in=True) == "LOOSE_STATION"
+        # Both are Overbets, but shoving 9x pot is not the same play as betting 1.2x.
+        assert grade("ALL_IN", "BET", 9000, 1200, user_all_in=True) == "SIZING_DIFF_OVERSIZED"
+        assert grade("BET", "ALL_IN", 1200, 9000, pro_all_in=True) == "SIZING_DIFF_UNDERSIZED"
+
+    def test_preflop_sizing_is_graded(self) -> None:
+        def grade(user_amt, pro_amt):
+            return grade_divergence(
+                "RAISE", "RAISE", 150.0, user_amt, pro_amt, is_postflop=False, facing=100.0
+            ).label
+
+        assert grade(300, 225) == "EXACT_MATCH"
+        assert grade(300, 5000) == "SIZING_DIFF_UNDERSIZED"
+        assert grade(1000, 225) == "SIZING_DIFF_OVERSIZED"
+
+    def test_only_playable_decisions_are_valid(self) -> None:
+        steps = build_replay_steps(
+            ["d dh p1 AsKs", "p1 cbr 300", "p2 cc", "d db 2c7d9s", "p1 cc", "p2 cbr 400", "p1 f"],
+            initial_pot=150.0,
+            initial_committed={1: 50.0, 2: 100.0},
+            starting_stacks=[1000.0, 1000.0],
+        )
+        deal, free, facing_bet = steps[0], steps[4], steps[6]
+        assert validate_decision(deal, "FOLD")
+        assert legal_actions(free) == ["CHECK", "BET", "ALL_IN"]
+        assert validate_decision(free, "BET", 0.0)
+        assert validate_decision(free, "BET", 701.0)
+        assert validate_decision(free, "BET", 100.0) is None
+        assert validate_decision(facing_bet, "CHECK")
+        assert validate_decision(facing_bet, "RAISE", 500.0)
+        assert validate_decision(facing_bet, "RAISE", 700.0) is None
+
+    def test_big_blind_option_and_facing_a_shove(self) -> None:
+        blinds = {"initial_pot": 150.0, "initial_committed": {1: 50.0, 2: 100.0}}
+        limped = build_replay_steps(["p1 cc", "p2 cc"], **blinds)
+        assert legal_actions(limped[1]) == ["CHECK", "RAISE", "ALL_IN"]
+        shoved = build_replay_steps(["p1 cbr 10000", "p2 cc"], **blinds)
+        assert legal_actions(shoved[1]) == ["FOLD", "CALL", "ALL_IN"]
+
+    def test_log_keeps_first_attempt_and_rejects_non_decisions(self) -> None:
+        record = {
+            "session_id": "s1", "hand_id": "h1", "street": "FLOP", "hero_seat": 1,
+            "step_index": 3, "user_action": "CHECK", "pro_action": "BET",
+            "divergence_label": "PASSIVE_MISSED_AGGRESSION",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "p.duckdb"
+            assert log_decision(record, db_path=db) is not None
+            assert log_decision({**record, "user_action": "BET"}, db_path=db) is None
+            assert log_decision({**record, "session_id": "s2"}, db_path=db) is not None
+            assert log_decision({**record, "step_index": 5}, db_path=db) is not None
+            with self.assertRaises(ValueError):
+                log_decision({**record, "step_index": 6, "pro_action": "DEAL_BOARD"}, db_path=db)
+            assert sum(row[3] for row in fetch_leak_summary(db_path=db)) == 3
+
 
 if __name__ == "__main__":
     unittest.main()

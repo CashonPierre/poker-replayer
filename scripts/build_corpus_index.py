@@ -5,7 +5,11 @@ CLI to index a directory of .phh files into data/corpus_index.duckdb.
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
+
+# Running this file directly puts scripts/ on the path, not the repo root.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.phh_indexer import index_phh_directory
 

@@ -11,6 +11,8 @@ from typing import Any
 
 import duckdb
 
+from core.replay_engine import DECISION_ACTIONS
+
 
 def init_progress_db(db_path: Path = Path("data/user_progress.duckdb")) -> duckdb.DuckDBPyConnection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -50,10 +52,39 @@ def init_progress_db(db_path: Path = Path("data/user_progress.duckdb")) -> duckd
 def log_decision(
     record: dict[str, Any],
     db_path: Path = Path("data/user_progress.duckdb"),
-) -> int:
-    """Append a single street-level decision grading record to user_progress.duckdb."""
+) -> int | None:
+    """
+    Append a single street-level decision grading record to user_progress.duckdb.
+
+    Only the first attempt at a spot counts: returns None, without writing, when this
+    session already has a decision for the same hand, seat and step.
+    """
+    for field in ("user_action", "pro_action"):
+        if record[field] not in DECISION_ACTIONS:
+            raise ValueError(f"{field} {record[field]!r} is not a player decision.")
+
     con = init_progress_db(db_path)
     try:
+        # Older versions could log non-decisions; those rows must not block a real attempt.
+        placeholders = ", ".join("?" for _ in DECISION_ACTIONS)
+        already_logged = con.execute(
+            f"""
+            SELECT 1 FROM decision_logs
+            WHERE session_id = ? AND hand_id = ? AND hero_seat = ? AND step_index = ?
+              AND pro_action IN ({placeholders})
+            LIMIT 1
+            """,
+            [
+                record.get("session_id", "default"),
+                record["hand_id"],
+                record.get("hero_seat"),
+                int(record.get("step_index", 0)),
+                *sorted(DECISION_ACTIONS),
+            ],
+        ).fetchone()
+        if already_logged:
+            return None
+
         row_id = con.execute("SELECT nextval('decision_logs_id_seq')").fetchone()[0]
         con.execute(
             """
@@ -110,6 +141,32 @@ def fetch_leak_summary(
             ORDER BY total DESC
             """
         ).fetchall()
+    finally:
+        con.close()
+
+
+def set_snap_back_mode(
+    row_id: int, mode: str, db_path: Path = Path("data/user_progress.duckdb")
+) -> None:
+    """Record what the user chose to do after a divergence was logged."""
+    con = init_progress_db(db_path)
+    try:
+        con.execute("UPDATE decision_logs SET snap_back_mode = ? WHERE id = ?", [mode, row_id])
+    finally:
+        con.close()
+
+
+def fetch_decisions(
+    db_path: Path = Path("data/user_progress.duckdb"),
+) -> list[dict[str, Any]]:
+    """Return every logged decision, oldest first."""
+    if not db_path.exists():
+        return []
+    con = duckdb.connect(str(db_path), read_only=True)
+    try:
+        cur = con.execute("SELECT * FROM decision_logs ORDER BY id")
+        cols = [d[0] for d in cur.description]
+        return [dict(zip(cols, row)) for row in cur.fetchall()]
     finally:
         con.close()
 

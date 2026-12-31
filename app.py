@@ -12,18 +12,31 @@ from typing import Any
 import duckdb
 import pandas as pd
 import streamlit as st
-import streamlit.components.v1 as components
 
+from core.drill import (
+    LABEL_TEXT,
+    SUIT_GLYPHS,
+    basic_choices,
+    bet_choices,
+    fmt_bb,
+    next_decision,
+    past_tense,
+    pick_spot,
+    tell_story,
+)
+from core.flop_tagger import canonicalize_flop
 from core.progress_store import (
     export_decisions_csv,
-    fetch_leak_summary,
+    fetch_decisions,
     log_decision,
+    set_snap_back_mode,
 )
 from core.replay_engine import (
-    apply_snap_back_continuation,
+    DECISION_ACTIONS,
     build_replay_steps,
     grade_divergence,
     parse_actions_json,
+    validate_decision,
 )
 
 CORPUS_DB = Path("data/corpus_index.duckdb")
@@ -34,9 +47,7 @@ EXPORT_CSV = Path("data/exports/decision_logs.csv")
 BB_SIZE = 100.0
 SB_SIZE = 50.0
 STARTING_STACK_CHIPS = 10000.0
-DECISION_ACTIONS = {"FOLD", "CHECK", "CALL", "BET", "RAISE", "ALL_IN"}
 
-SUIT_GLYPHS = {"s": "♠", "h": "♥", "d": "♦", "c": "♣"}
 POS_LABELS_BY_COUNT: dict[int, dict[int, str]] = {
     2: {1: "BTN/SB", 2: "BB"},
     3: {1: "SB", 2: "BB", 3: "BTN"},
@@ -46,10 +57,22 @@ POS_LABELS_BY_COUNT: dict[int, dict[int, str]] = {
 }
 
 
-def _fmt_bb(chips: float, bb_size: float = BB_SIZE) -> str:
-    bb = chips / bb_size
-    formatted = f"{bb:.2f}".rstrip("0").rstrip(".")
-    return f"{formatted} BB"
+def _flop_search_term(text: str) -> str:
+    """Turn a full flop in any suits or order into its canonical form; keep partial text as is."""
+    try:
+        return canonicalize_flop(text)
+    except ValueError:
+        return text.strip()
+
+
+def _describe_step(step: Any, hero_seat: int, reveal_all_holes: bool) -> str:
+    """Describe a step without showing cards the hero could not see."""
+    if step.action_type == "DEAL_HOLE":
+        seat = step.raw_action.split()[2]
+        if seat != f"p{hero_seat}" and not reveal_all_holes:
+            return f"`{seat} is dealt two cards` (DEAL_HOLE)"
+    amt_str = f" · {fmt_bb(step.amount)}" if step.amount > 0 else ""
+    return f"`{step.raw_action}` ({step.action_type}{amt_str})"
 
 
 @st.cache_data(show_spinner=False)
@@ -174,13 +197,14 @@ def _compute_table_state(
         street_bets[2] = BB_SIZE
         stacks[1] -= SB_SIZE
         stacks[2] -= BB_SIZE
-        last_action[1] = f"SB {_fmt_bb(SB_SIZE)}"
-        last_action[2] = f"BB {_fmt_bb(BB_SIZE)}"
+        last_action[1] = f"SB {fmt_bb(SB_SIZE)}"
+        last_action[2] = f"BB {fmt_bb(BB_SIZE)}"
 
     for s in steps[:step_idx]:
         if s.action_type == "DEAL_BOARD":
             street_bets.clear()
             last_action.clear()
+            last_action.update({f: "FOLDED" for f in folded})
             continue
 
         seat = s.actor_seat
@@ -191,7 +215,7 @@ def _compute_table_state(
 
         if s.action_type == "FOLD":
             folded.add(seat)
-            last_action[seat] = "FOLD"
+            last_action[seat] = "FOLDED"
         elif s.action_type == "CHECK":
             last_action[seat] = "CHECK"
         elif s.action_type == "CALL":
@@ -199,19 +223,20 @@ def _compute_table_state(
             delta = max(0.0, target - prev_committed)
             stacks[seat] = max(0.0, stacks.get(seat, STARTING_STACK_CHIPS) - delta)
             street_bets[seat] = target
-            last_action[seat] = f"CALL {_fmt_bb(target)}" if target > 0 else "CALL"
+            last_action[seat] = f"CALL {fmt_bb(target)}" if target > 0 else "CALL"
         elif s.action_type in ("BET", "RAISE", "ALL_IN"):
             delta = max(0.0, s.amount - prev_committed)
             stacks[seat] = max(0.0, stacks.get(seat, STARTING_STACK_CHIPS) - delta)
             street_bets[seat] = s.amount
             verb = "ALL-IN" if s.action_type == "ALL_IN" else s.action_type
-            last_action[seat] = f"{verb} {_fmt_bb(s.amount)}"
+            last_action[seat] = f"{verb} {fmt_bb(s.amount)}"
             if s.street == "PREFLOP":
                 live_pfa_seat = seat
 
     if steps and steps[step_idx].action_type == "DEAL_BOARD":
         street_bets.clear()
         last_action.clear()
+        last_action.update({f: "FOLDED" for f in folded})
 
     return folded, street_bets, last_action, stacks, live_pfa_seat
 
@@ -234,7 +259,6 @@ def render_poker_table(
     )
     pos_map = POS_LABELS_BY_COUNT.get(num_players, {})
     btn_seat = 1 if num_players == 2 else num_players
-    max_street_bet = max(street_bets.values(), default=0.0)
 
     # Rotate clockwise so Hero always sits at bottom-center (90 deg)
     ordered_seats = [
@@ -251,7 +275,7 @@ def render_poker_table(
         sx = 50.0 + 38.5 * math.cos(rad)
         sy = 50.0 + 36.5 * math.sin(rad)
 
-        bx = 50.0 + 24.5 * math.cos(rad)
+        bx = 50.0 + 21.5 * math.cos(rad)
         by = 50.0 + 20.0 * math.sin(rad)
 
         raw_cards = holes.get(str(seat), holes.get(seat, []))
@@ -260,39 +284,36 @@ def render_poker_table(
             if isinstance(raw_cards, str) and raw_cards
             else list(raw_cards or [])
         )
-        show_cards = (seat == hero_seat) or reveal_all_holes
+        is_hero = seat == hero_seat
+        is_folded = seat in folded
 
-        if show_cards and cards:
-            cards_html = "".join(_render_card_html(c, small=True) for c in cards[:2])
+        if (is_hero or reveal_all_holes) and cards:
+            cards_html = "".join(_render_card_html(c, small=not is_hero) for c in cards[:2])
+        elif is_folded:
+            cards_html = ""
         else:
             cards_html = _render_card_html("", face_down=True, small=True) * 2
 
         player_name = (
             players[seat - 1] if 0 <= seat - 1 < len(players) else f"Seat {seat}"
         )
+        if is_hero:
+            player_name = "You"
         pos_label = pos_map.get(seat, f"P{seat}")
-        is_folded = seat in folded
         is_active = active_seat == seat
 
         badges = [f'<span class="pos">{pos_label}</span>']
-        if seat == hero_seat:
-            badges.append('<span class="tag hero">HERO</span>')
         if live_pfa_seat == seat:
-            badges.append('<span class="tag pfa">PFA</span>')
+            badges.append('<span class="tag pfa">RAISER</span>')
         if seat == btn_seat:
             badges.append('<span class="dealer-btn">D</span>')
 
         if is_active:
-            to_call = max(0.0, max_street_bet - street_bets.get(seat, 0.0))
-            status_text = (
-                f"TO ACT · Call {_fmt_bb(to_call)}"
-                if to_call > 0
-                else "TO ACT · Check/Bet"
-            )
+            status_text = "YOUR TURN" if is_hero else "TO ACT"
         else:
-            status_text = last_action.get(seat, "WAITING")
+            status_text = last_action.get(seat, "")
 
-        stack_text = _fmt_bb(stacks.get(seat, STARTING_STACK_CHIPS))
+        stack_text = fmt_bb(stacks.get(seat, STARTING_STACK_CHIPS))
         state_cls = " active" if is_active else (" folded" if is_folded else "")
 
         seats_markup.append(
@@ -301,7 +322,7 @@ def render_poker_table(
               <div class="hole-row">{cards_html}</div>
               <div class="hud-plate">
                 <div class="hud-top">
-                  <span class="pname">p{seat} · {player_name[:9]}</span>
+                  <span class="pname">{player_name[:10]}</span>
                   <span class="badges">{"".join(badges)}</span>
                 </div>
                 <div class="hud-stack">{stack_text}</div>
@@ -316,7 +337,7 @@ def render_poker_table(
             bets_markup.append(
                 f"""
                 <div class="chip-pill" style="left:{bx:.2f}%; top:{by:.2f}%;">
-                  <span class="chip-dot"></span>{_fmt_bb(bet_amt)}
+                  <span class="chip-dot"></span>{fmt_bb(bet_amt)}
                 </div>
                 """
             )
@@ -330,12 +351,14 @@ def render_poker_table(
 
     html = f"""
     <style>
-      * {{ box-sizing: border-box; }}
-      body {{ margin: 0; padding: 0; background: transparent; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; }}
+      .stage, .stage * {{ box-sizing: border-box; }}
       .stage {{
         position: relative;
         width: 100%;
-        height: 525px;
+        height: 425px;
+        container-type: inline-size;
+        font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+        line-height: 1.3;
         background: radial-gradient(circle at 50% 50%, #172033 0%, #0b101b 100%);
         border-radius: 18px;
         border: 1px solid #1e293b;
@@ -437,7 +460,7 @@ def render_poker_table(
       .seat-pod {{
         position: absolute;
         transform: translate(-50%, -50%);
-        width: 166px;
+        width: 150px;
         display: flex;
         flex-direction: column;
         align-items: center;
@@ -501,7 +524,6 @@ def render_poker_table(
         font-weight: 800;
         color: #0f172a;
       }}
-      .tag.hero {{ background: #38bdf8; }}
       .tag.pfa {{ background: #fbbf24; }}
       .dealer-btn {{
         display: inline-flex;
@@ -556,253 +578,505 @@ def render_poker_table(
         background: #ef4444;
         border: 1.5px dashed #ffffff;
       }}
+      @container (max-width: 620px) {{
+        .seat-pod {{ width: 104px; }}
+        .hud-plate {{ padding: 4px 5px; }}
+        .hud-top {{ flex-wrap: wrap; justify-content: center; font-size: 10px; }}
+        .chip-pill {{ display: none; }}  /* no room; each seat already shows its bet */
+        .rail {{ left: 6%; right: 6%; }}
+        .board-row {{ gap: 3px; }}
+        .board-row .pcard {{ width: 32px; height: 45px; }}
+      }}
     </style>
     <div class="stage">
       <div class="rail">
         <div class="felt"></div>
       </div>
       <div class="center-hud">
-        <div class="pot-banner">{street} · POT {_fmt_bb(pot_before)}</div>
+        <div class="pot-banner">{street} · POT {fmt_bb(pot_before)}</div>
         <div class="board-row">{"".join(board_slots)}</div>
       </div>
       {"".join(bets_markup)}
       {"".join(seats_markup)}
     </div>
     """
-    components.html(html, height=540)
+    st.html(html)
+
+
+PAGE_CSS = """
+<style>
+  .block-container { padding-top: 3.4rem; padding-bottom: 1.5rem; max-width: 1080px; }
+  .block-container [data-testid="stVerticalBlock"] { gap: 0.6rem; }
+  .story { font-size: 0.92rem; opacity: 0.8; min-height: 1.4em; }
+</style>
+"""
+
+POT_TYPE_TEXT = {
+    "ALL": "Any pot",
+    "LIMP": "Limped pot",
+    "SRP": "Single-raised pot",
+    "3BET": "3-bet pot",
+    "4BET_PLUS": "4-bet+ pot",
+}
+ANY_SEAT = "Anyone who sees the flop"
+BOT_NAME = "Pluribus"
+ONLY_BOT = "Only Pluribus (the AI)"
+
+
+def _texture_text(bucket: str) -> str:
+    """'ace_high|two_tone|unpaired|connected' -> 'Ace high, two tone, unpaired, connected'."""
+    if bucket == "ALL":
+        return "Any flop"
+    parts = [p.replace("_", " ") for p in bucket.split("|")]
+    parts = [p for p in parts if p != "paired board"]  # already said by the pairing tag
+    return ", ".join(parts).capitalize()
+
+
+# --- Session state transitions. All run as widget callbacks, before the page redraws. ---
+
+
+def _open_spot(hand_id: str, seat: int) -> None:
+    st.session_state["hand_id"] = hand_id
+    st.session_state["hero_seat"] = seat
+    st.session_state["step_idx"] = None  # the page starts at the hero's first decision
+    st.session_state["feedback"] = None
+
+
+def _deal_next_hand(rows: list[dict[str, Any]], play_as: str) -> None:
+    played = st.session_state.setdefault("played", set())
+    if st.session_state.get("hand_id"):
+        played.add(st.session_state["hand_id"])
+    spot = pick_spot(rows, player=BOT_NAME if play_as == ONLY_BOT else None, avoid=played)
+    if spot is None:  # nothing fits the seat preference; any seat beats an empty screen
+        spot = pick_spot(rows) or (rows[0]["hand_id"], 1)
+    _open_spot(*spot)
+
+
+def _go_to_step(step_idx: int) -> None:
+    st.session_state["step_idx"] = step_idx
+    st.session_state["feedback"] = None
+
+
+def _on_hand_or_seat_change() -> None:
+    _open_spot(st.session_state["hand_id"], st.session_state["hero_seat"])
+
+
+def _on_slider_change() -> None:
+    _go_to_step(st.session_state["step_slider"])
+
+
+def _mark_seen(seen_key: tuple[str, int], up_to: int) -> None:
+    """Remember how much of the hand this hero has seen; earlier spots are no longer a test."""
+    seen = st.session_state.setdefault("seen_steps", {})
+    seen[seen_key] = max(seen.get(seen_key, 0), up_to)
+
+
+def _decide(
+    hand: dict[str, Any],
+    step: Any,
+    hero_seat: int,
+    position: str,
+    session_id: str,
+    action: str,
+    amount: float = 0.0,
+) -> None:
+    """Grade one decision, log it if it was a fair attempt, and show the feedback."""
+    if action == "CUSTOM":
+        action = "RAISE" if step.facing > 0 else "BET"
+        # Rounded because 2.3 BB * 100 is not exactly 230 chips in floating point.
+        amount = round(st.session_state["custom_bb"] * BB_SIZE, 2)
+    if action == "ALL_IN":
+        amount = step.all_in_total
+    problem = validate_decision(step, action, amount)
+    if problem:
+        st.session_state["problem"] = problem
+        return
+
+    grading = grade_divergence(
+        user_action_type=action,
+        pro_action_type=step.action_type,
+        pot_before=step.pot_before,
+        user_amount=amount,
+        pro_amount=step.amount,
+        user_all_in=amount >= step.all_in_total,
+        pro_all_in=(step.action_type == "ALL_IN"),
+        is_postflop=step.street != "PREFLOP",
+        facing=step.facing,
+        committed=step.committed,
+    )
+    matched = grading.label == "EXACT_MATCH"
+    seen_key = (hand["hand_id"], hero_seat)
+    row_id = None
+    if st.session_state["seen_steps"].get(seen_key, 0) <= step.index:
+        row_id = log_decision(
+            {
+                "session_id": session_id,
+                "hand_id": hand["hand_id"],
+                "street": step.street,
+                "hero_seat": hero_seat,
+                "hero_position": position,
+                "pot_type": hand["pot_type"],
+                "flop_bucket": hand["flop_bucket"],
+                "canonical_flop": hand["canonical_flop"],
+                "step_index": step.index,
+                "user_action": grading.user_action,
+                "pro_action": step.action_type,
+                "user_bucket": grading.user_bucket,
+                "pro_bucket": grading.pro_bucket,
+                "divergence_label": grading.label,
+                "snap_back_mode": "none" if matched else "adopt_pro",
+                "pot_before": step.pot_before,
+            },
+            db_path=PROGRESS_DB,
+        )
+    if row_id is not None:
+        st.session_state.setdefault("score", []).append(matched)
+
+    _mark_seen(seen_key, step.index + 1)
+    st.session_state["feedback"] = {
+        "label": grading.label,
+        "you": past_tense(grading.user_action, amount),
+        "pro": past_tense(step.action_type, step.amount),
+        "row_id": row_id,
+        "revealed": False,
+    }
+
+
+def _reveal_cards(seen_key: tuple[str, int], last_step: int) -> None:
+    """Show every hand. Later decisions in this hand stop counting."""
+    feedback = st.session_state["feedback"]
+    feedback["revealed"] = True
+    _mark_seen(seen_key, last_step + 1)
+    if feedback["row_id"] is not None and feedback["label"] != "EXACT_MATCH":
+        set_snap_back_mode(feedback["row_id"], "reveal_hand", db_path=PROGRESS_DB)
+
+
+# --- Page sections ---
+
+
+def _render_choices(step: Any, args: tuple[Any, ...]) -> None:
+    """One button per playable action. F folds, K checks or calls, numbers pick a size."""
+    with st.container(horizontal=True, key="basic_actions"):
+        for c in basic_choices(step):
+            st.button(
+                c.label, key=f"act_{c.action}", shortcut="F" if c.action == "FOLD" else "K",
+                on_click=_decide, args=(*args, c.action),
+            )
+        can_raise = step.all_in_total > step.facing
+        if can_raise:
+            st.button(
+                f"All-in {fmt_bb(step.all_in_total)}", key="act_ALL_IN",
+                on_click=_decide, args=(*args, "ALL_IN"),
+            )
+    if not can_raise:
+        return
+    with st.container(horizontal=True, key="bet_actions", gap="xsmall"):
+        for i, c in enumerate(bet_choices(step)):
+            st.button(
+                c.label, key=f"size_{i}", shortcut=str(i + 1),
+                on_click=_decide, args=(*args, c.action, c.amount),
+            )
+        low = min(step.min_raise_to, step.all_in_total) / BB_SIZE
+        with st.popover("Other size"):
+            st.number_input(
+                "Total for this street (BB)", min_value=low,
+                max_value=step.all_in_total / BB_SIZE, value=low, step=0.5, key="custom_bb",
+            )
+            st.button(
+                "Raise" if step.facing > 0 else "Bet", key="act_CUSTOM", type="primary",
+                on_click=_decide, args=(*args, "CUSTOM"),
+            )
+
+
+def _render_feedback(feedback: dict[str, Any], pro_name: str, hand_goes_on: bool) -> None:
+    text = f"**{LABEL_TEXT[feedback['label']]}.** You {feedback['you']}. {pro_name} {feedback['pro']}."
+    if hand_goes_on and feedback["label"] != "EXACT_MATCH":
+        text += " The hand continues with the pro's play."
+    if feedback["row_id"] is None:
+        text += " _(Practice only, not counted.)_"
+    if feedback["label"] == "EXACT_MATCH":
+        st.success(text, icon=":material/check_circle:")
+    else:
+        st.warning(text, icon=":material/compare_arrows:")
+
+
+def render_play_tab(rows: list[dict[str, Any]], play_as: str, session_id: str) -> None:
+    hand = next(r for r in rows if r["hand_id"] == st.session_state["hand_id"])
+    hand_id = hand["hand_id"]
+    hero_seat = int(st.session_state["hero_seat"])
+    seen_key = (hand_id, hero_seat)
+
+    actions = parse_actions_json(hand["actions_json"])
+    holes = json.loads(hand["hole_cards_json"])
+    players = json.loads(hand["players_json"])
+    num_players = int(hand["num_players"])
+    pos_map = POS_LABELS_BY_COUNT.get(num_players, {})
+    position = pos_map.get(hero_seat, f"p{hero_seat}")
+    names = {**pos_map, hero_seat: "You"}
+    pro_name = players[hero_seat - 1] if hero_seat <= len(players) else "The pro"
+    steps = build_replay_steps(
+        actions,
+        initial_pot=SB_SIZE + BB_SIZE,
+        initial_committed={1: SB_SIZE, 2: BB_SIZE},
+        starting_stacks=[STARTING_STACK_CHIPS] * num_players,
+    )
+    last_step = len(steps) - 1
+
+    if st.session_state.get("step_idx") is None:
+        st.session_state["step_idx"] = next_decision(steps, hero_seat) or 0
+    step_idx = min(st.session_state["step_idx"], last_step)
+    step = steps[step_idx]
+    _mark_seen(seen_key, step_idx)
+
+    feedback = st.session_state.get("feedback")
+    is_hero_turn = step.actor_seat == hero_seat and step.action_type in DECISION_ACTIONS
+    following = next_decision(steps, hero_seat, after=step_idx)
+    hand_over = step_idx == last_step and not (is_hero_turn and not feedback)
+    # Cards turn over when asked for, or once the hand has been played out.
+    reveal_all_holes = hand_over or bool(feedback and feedback["revealed"])
+    if hand_over:
+        _mark_seen(seen_key, last_step + 1)
+
+    # Header: who you are, plus only what a player at the table would know by now.
+    flop_step = next((s.index for s in steps if s.action_type == "DEAL_BOARD"), last_step + 1)
+    facts = [f"Playing **{pro_name}**'s hand from **{position}**"]
+    if step_idx >= flop_step:
+        facts.append(POT_TYPE_TEXT.get(hand["pot_type"], hand["pot_type"]))
+        facts.append(f"{hand['players_saw_flop']} players saw the flop")
+    score = st.session_state.get("score", [])
+    if score:
+        facts.append(f"This session: {sum(score)} of {len(score)} matched")
+    st.markdown(" &nbsp;·&nbsp; ".join(facts))
+
+    # What happened since the hero's previous decision.
+    previous = max(
+        (s.index for s in steps[:step_idx] if s.actor_seat == hero_seat
+         and s.action_type in DECISION_ACTIONS),
+        default=-1,
+    )
+    # Include the current step only if it is not a hero decision still to be made.
+    until = step_idx if is_hero_turn else step_idx + 1
+    story = tell_story(steps[previous + 1 : until], names)
+    st.html(f'<div class="story">{story or "You are first to act."}</div>')
+
+    render_poker_table(
+        num_players=num_players,
+        players=players,
+        hero_seat=hero_seat,
+        holes=holes,
+        board_cards=_extract_board_cards(actions, step_idx),
+        steps=steps,
+        step_idx=step_idx,
+        street=step.street,
+        pot_before=step.pot_before + (step.delta if hand_over else 0.0),
+        active_seat=None if hand_over or feedback else step.actor_seat,
+        reveal_all_holes=reveal_all_holes,
+    )
+
+    def next_hand_button(primary: bool) -> None:
+        st.button(
+            "Next hand", key="next_hand", shortcut="Enter" if primary else "N", icon=":material/style:",
+            type="primary" if primary else "secondary",
+            on_click=_deal_next_hand, args=(rows, play_as),
+        )
+
+    problem = st.session_state.pop("problem", None)
+    if problem:
+        st.error(problem)
+
+    if feedback:
+        _render_feedback(feedback, pro_name, hand_goes_on=following is not None)
+        with st.container(horizontal=True, key="after_decision"):
+            if following is not None:
+                st.button(
+                    "Continue", key="continue", type="primary", shortcut="Enter",
+                    on_click=_go_to_step, args=(following,),
+                )
+            elif step_idx < last_step:
+                st.button(
+                    "See how it ended", key="continue", type="primary", shortcut="Enter",
+                    on_click=_go_to_step, args=(last_step,),
+                )
+            next_hand_button(primary=step_idx == last_step)
+            if not reveal_all_holes:
+                st.button(
+                    "Show all cards", key="reveal", type="tertiary",
+                    help="Later decisions in this hand won't count.",
+                    on_click=_reveal_cards, args=(seen_key, last_step),
+                )
+    elif is_hero_turn:
+        if st.session_state["seen_steps"][seen_key] > step_idx:
+            st.caption("You have already seen this answer, so this attempt won't count.")
+        _render_choices(step, (hand, step, hero_seat, position, session_id))
+    else:
+        with st.container(horizontal=True, key="after_decision"):
+            if following is not None:
+                st.button(
+                    "Go to my next decision", key="continue", type="primary", shortcut="Enter",
+                    on_click=_go_to_step, args=(following,),
+                )
+            next_hand_button(primary=following is None)
+
+    with st.expander("Step through the hand"):
+        st.session_state["step_slider"] = step_idx
+        st.slider("Step", 0, last_step, key="step_slider", on_change=_on_slider_change)
+        with st.container(horizontal=True, key="step_buttons"):
+            for label, target in (
+                ("Start", 0),
+                ("Back", max(0, step_idx - 1)),
+                ("Forward", min(last_step, step_idx + 1)),
+            ):
+                st.button(
+                    label, key=f"step_{label}", disabled=target == step_idx,
+                    on_click=_go_to_step, args=(target,),
+                )
+        if is_hero_turn and not feedback:
+            st.caption("This step is your decision, so the pro's play is hidden.")
+        else:
+            st.caption(f"This step: {_describe_step(step, hero_seat, reveal_all_holes)}")
+        if st.toggle("Show the full hand (spoiler)", key=f"timeline_{hand_id}_{hero_seat}"):
+            _mark_seen(seen_key, last_step + 1)
+            st.dataframe(
+                pd.DataFrame(
+                    {
+                        "Step": s.index,
+                        "Street": s.street.title(),
+                        "Player": pos_map.get(s.actor_seat, "") if s.actor_seat else "",
+                        "Action": s.action_type.replace("_", " ").capitalize(),
+                        "Amount": fmt_bb(s.amount) if s.amount > 0 else "",
+                        "Pot before": fmt_bb(s.pot_before),
+                    }
+                    for s in steps
+                    if s.action_type != "DEAL_HOLE"
+                ),
+                hide_index=True,
+            )
+
+
+def render_analytics_tab() -> None:
+    decisions = fetch_decisions(db_path=PROGRESS_DB)
+    if not decisions:
+        st.info("Nothing here yet. Play a few hands and your results will show up.")
+        return
+
+    df = pd.DataFrame(decisions)
+    df["matched"] = df["divergence_label"] == "EXACT_MATCH"
+    misses = df[~df["matched"]]
+
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Decisions", len(df))
+    col2.metric("Matched the pro", f"{df['matched'].mean():.0%}")
+    col3.metric("Hands played", df["hand_id"].nunique())
+    if len(df) < 50:
+        st.caption(
+            "Small sample: these numbers move a lot until you have around 50 decisions."
+        )
+
+    if not misses.empty:
+        st.markdown("##### Where you differ from the pro")
+        counts = misses["divergence_label"].map(lambda x: LABEL_TEXT.get(x, x)).value_counts()
+        st.dataframe(
+            pd.DataFrame({"Difference": counts.index, "Times": counts.values}),
+            hide_index=True,
+            column_config={
+                "Times": st.column_config.ProgressColumn(
+                    format="%d", min_value=0, max_value=int(counts.max())
+                )
+            },
+        )
+
+    st.markdown("##### Match rate by spot")
+    group_names = {
+        "Street": df["street"].str.title(),
+        "Position": df["hero_position"],
+        "Pot type": df["pot_type"].map(lambda x: POT_TYPE_TEXT.get(x, x)),
+        "Flop": df["flop_bucket"].map(_texture_text),
+    }
+    by = st.segmented_control(
+        "Group by", list(group_names), default="Street", required=True, label_visibility="collapsed"
+    )
+    table = (
+        df.groupby(group_names[by])["matched"]
+        .agg(["size", "mean"])
+        .sort_values("size", ascending=False)
+        .reset_index()
+    )
+    table.columns = [by, "Decisions", "Matched"]
+    st.dataframe(
+        table,
+        hide_index=True,
+        column_config={
+            "Matched": st.column_config.ProgressColumn(
+                format="percent", min_value=0.0, max_value=1.0
+            )
+        },
+    )
+
+    if st.button("Export to CSV", icon=":material/download:"):
+        exported = export_decisions_csv(out_csv=EXPORT_CSV, db_path=PROGRESS_DB)
+        st.success(f"Exported {exported} rows to `{EXPORT_CSV}`.")
 
 
 def main() -> None:
-    st.set_page_config(page_title="Pluribus NLHE Replayer", layout="wide")
-    st.title("Pluribus NLHE Replay & Leak Analytics")
+    st.set_page_config(page_title="Poker Replayer", page_icon="♠", layout="wide")
+    st.html(PAGE_CSS)
 
     if not CORPUS_DB.exists():
         st.warning(
-            f"Corpus index not found at `{CORPUS_DB}`. Run `scripts/build_corpus_index.py` first."
+            f"No hands indexed yet (`{CORPUS_DB}` is missing). "
+            "Run `python scripts/build_corpus_index.py` first."
         )
+        return
 
     pot_options, bucket_options = load_filter_options()
-
     with st.sidebar:
-        st.header("Corpus Filters")
-        pot_type = st.selectbox("Pot Formation", pot_options)
-        flop_bucket = st.selectbox("Flop Texture Bucket", bucket_options)
-        canonical_flop = st.text_input("Canonical Flop Filter", placeholder="e.g. As9s2h")
-        min_players = st.slider("Min Players Seeing Flop", 2, 6, 2)
-        session_id = st.text_input("Session ID", value="default")
-        hide_pro_on_hero = st.checkbox("Hide Pro Action on Hero's Turn", value=True)
+        st.header("What to practise")
+        play_as = st.selectbox("Play as", [ANY_SEAT, ONLY_BOT])
+        pot_type = st.selectbox(
+            "Pot", pot_options, format_func=lambda x: POT_TYPE_TEXT.get(x, x)
+        )
+        flop_bucket = st.selectbox("Flop type", bucket_options, format_func=_texture_text)
+        min_players = st.slider("Players on the flop, at least", 2, 6, 2)
+        flop_search = st.text_input("Exact flop", placeholder="e.g. Kd7c2h")
+        rows = load_corpus_rows(
+            pot_type, flop_bucket, _flop_search_term(flop_search), min_players
+        )
+        st.caption(f"{len(rows):,} hands match")
 
-    tab_replay, tab_analytics = st.tabs(["Replay & Snap-Back", "Leak Analytics"])
-
-    with tab_replay:
-        rows = load_corpus_rows(pot_type, flop_bucket, canonical_flop, min_players)
+    tab_play, tab_analytics = st.tabs(["Play", "My leaks"])
+    with tab_play:
         if not rows:
-            st.info("No indexed hands match the current filters.")
+            st.info("No hands match these filters. Try loosening one in the sidebar.")
         else:
             hand_ids = [r["hand_id"] for r in rows]
-            selected_id = st.selectbox("Select Hand", hand_ids)
-            hand = next(r for r in rows if r["hand_id"] == selected_id)
-
-            actions = parse_actions_json(hand["actions_json"])
-            holes = json.loads(hand["hole_cards_json"])
-            players = json.loads(hand["players_json"])
-            num_players = int(hand["num_players"])
-            pos_map = POS_LABELS_BY_COUNT.get(num_players, {})
-            initial_blinds = {1: SB_SIZE, 2: BB_SIZE} if num_players >= 2 else {}
-            steps = build_replay_steps(
-                actions,
-                initial_pot=SB_SIZE + BB_SIZE,
-                initial_committed=initial_blinds,
-                starting_stacks=[STARTING_STACK_CHIPS] * num_players,
-            )
-
-            col_meta1, col_meta2, col_meta3, col_meta4 = st.columns(4)
-            col_meta1.metric("Pot Type", hand["pot_type"])
-            col_meta2.metric("Canonical Flop", hand["canonical_flop"])
-            col_meta3.metric("Players Flop", hand["players_saw_flop"])
-            pfa_num = int(hand["pfa_seat"]) if hand["pfa_seat"] is not None else None
-            pfa_display = f"p{pfa_num} ({pos_map.get(pfa_num, '')})" if pfa_num else "-"
-            col_meta4.metric("Final Preflop PFA", pfa_display)
-
-            hero_seat = st.selectbox(
-                "Hero Seat",
-                options=list(range(1, num_players + 1)),
-                format_func=lambda s: f"p{s} ({pos_map.get(s, f'Seat {s}')}) — {players[s - 1] if s - 1 < len(players) else ''}",
-                index=0,
-            )
-
             if (
-                "step_idx" not in st.session_state
-                or st.session_state.get("active_hand") != selected_id
-                or st.session_state.get("active_hero") != int(hero_seat)
+                st.session_state.get("hand_id") not in hand_ids
+                or st.session_state.get("dealt_for") != play_as
             ):
-                st.session_state["active_hand"] = selected_id
-                st.session_state["active_hero"] = int(hero_seat)
-                first_hero = next(
-                    (
-                        s.index
-                        for s in steps
-                        if s.actor_seat == int(hero_seat)
-                        and s.action_type in DECISION_ACTIONS
-                    ),
-                    0,
-                )
-                st.session_state["step_idx"] = first_hero
-                st.session_state["reveal_all_holes"] = False
-                st.session_state["last_grading"] = None
-
-            max_step = max(0, len(steps) - 1)
-            nav1, nav2, nav3, nav4 = st.columns(4)
-            if nav1.button("⏮ Deal (Step 0)", width="stretch"):
-                st.session_state["step_idx"] = 0
-                st.rerun()
-            if nav2.button("◀ Prev Step", width="stretch"):
-                st.session_state["step_idx"] = max(0, st.session_state["step_idx"] - 1)
-                st.rerun()
-            if nav3.button("▶ Next Step", width="stretch"):
-                st.session_state["step_idx"] = min(max_step, st.session_state["step_idx"] + 1)
-                st.rerun()
-            if nav4.button("⏭ Next Hero Turn", width="stretch"):
-                nxt = next(
-                    (
-                        s.index
-                        for s in steps
-                        if s.index > st.session_state["step_idx"]
-                        and s.actor_seat == int(hero_seat)
-                        and s.action_type in DECISION_ACTIONS
-                    ),
-                    None,
-                )
-                if nxt is not None:
-                    st.session_state["step_idx"] = nxt
-                    st.rerun()
-
-            step_idx = st.slider(
-                "Replay Step",
-                0,
-                max_step,
-                value=min(st.session_state["step_idx"], max_step),
+                st.session_state["dealt_for"] = play_as
+                _deal_next_hand(rows, play_as)
+            players = json.loads(
+                next(r for r in rows if r["hand_id"] == st.session_state["hand_id"])["players_json"]
             )
-            st.session_state["step_idx"] = step_idx
-            current_step = steps[step_idx]
-
-            st.subheader(
-                f"Street: {current_step.street} | Pot Before: {_fmt_bb(current_step.pot_before)}"
-            )
-            is_hero_turn = current_step.actor_seat == int(hero_seat)
-            if is_hero_turn and hide_pro_on_hero:
-                st.caption("Pro Action: `Hidden while it is Hero's turn (submit decision or uncheck in sidebar)`")
-            else:
-                amt_str = f" · {_fmt_bb(current_step.amount)}" if current_step.amount > 0 else ""
-                st.caption(
-                    f"Pro Action: `{current_step.raw_action}` ({current_step.action_type}{amt_str})"
+            pos_map = POS_LABELS_BY_COUNT.get(len(players), {})
+            with st.sidebar.expander("Pick a specific hand"):
+                st.selectbox("Hand", hand_ids, key="hand_id", on_change=_on_hand_or_seat_change)
+                st.selectbox(
+                    "Seat",
+                    range(1, len(players) + 1),
+                    key="hero_seat",
+                    format_func=lambda s: f"{pos_map.get(s, s)}: {players[s - 1]}",
+                    on_change=_on_hand_or_seat_change,
                 )
-
-            board_cards = _extract_board_cards(actions, step_idx)
-            render_poker_table(
-                num_players=num_players,
-                players=players,
-                hero_seat=int(hero_seat),
-                holes=holes,
-                board_cards=board_cards,
-                steps=steps,
-                step_idx=step_idx,
-                street=current_step.street,
-                pot_before=current_step.pot_before,
-                active_seat=current_step.actor_seat,
-                reveal_all_holes=bool(st.session_state["reveal_all_holes"]),
-            )
-
-            if st.session_state["reveal_all_holes"]:
-                with st.expander("Revealed All Hole Cards", expanded=False):
-                    st.json(holes)
-
-            st.markdown("#### Grade Your Decision vs. Pro")
-            c1, c2, c3 = st.columns(3)
-            user_action = c1.selectbox(
-                "Your Action",
-                ["FOLD", "CHECK", "CALL", "BET", "RAISE", "ALL_IN"],
-            )
-            user_amount_bb = c2.number_input(
-                "Your Amount (BB)", min_value=0.0, value=0.0, step=0.5
-            )
-            snap_mode = c3.selectbox(
-                "On Divergence Snap-Back", ["adopt_pro", "reveal_hand"]
-            )
-
-            if st.button("Submit & Grade Decision"):
-                is_postflop = current_step.street != "PREFLOP"
-                user_amount_chips = user_amount_bb * BB_SIZE
-                pro_sizing_amt = (
-                    current_step.delta if current_step.delta > 0 else current_step.amount
+                session_id = st.text_input(
+                    "Session name",
+                    value="default",
+                    help="A spot counts once per session. Use a new name to be tested on it again.",
                 )
-                grading = grade_divergence(
-                    user_action_type=user_action,
-                    pro_action_type=current_step.action_type,
-                    pot_before=current_step.pot_before,
-                    user_amount=user_amount_chips,
-                    pro_amount=pro_sizing_amt,
-                    user_all_in=(user_action == "ALL_IN"),
-                    pro_all_in=(current_step.action_type == "ALL_IN"),
-                    is_postflop=is_postflop,
-                )
-                snap = apply_snap_back_continuation(steps, step_idx, mode=snap_mode)
-
-                log_decision(
-                    {
-                        "session_id": session_id,
-                        "hand_id": hand["hand_id"],
-                        "street": current_step.street,
-                        "hero_seat": hero_seat,
-                        "hero_position": pos_map.get(int(hero_seat), f"p{hero_seat}"),
-                        "pot_type": hand["pot_type"],
-                        "flop_bucket": hand["flop_bucket"],
-                        "canonical_flop": hand["canonical_flop"],
-                        "step_index": step_idx,
-                        "user_action": user_action,
-                        "pro_action": current_step.action_type,
-                        "user_bucket": grading.user_bucket,
-                        "pro_bucket": grading.pro_bucket,
-                        "divergence_label": grading.label,
-                        "snap_back_mode": snap_mode,
-                        "pot_before": current_step.pot_before,
-                    },
-                    db_path=PROGRESS_DB,
-                )
-
-                st.session_state["last_grading"] = grading.__dict__
-                st.session_state["reveal_all_holes"] = snap["reveal_all_holes"]
-                st.session_state["step_idx"] = snap["next_index"]
-                st.rerun()
-
-            if st.session_state.get("last_grading"):
-                g = st.session_state["last_grading"]
-                st.info(f"**{g['label']}** — {g['notes']}")
-
-            with st.expander("Full Hand Timeline (Spoiler)", expanded=False):
-                timeline_rows = []
-                for s in steps:
-                    row = dict(s.__dict__)
-                    row["amount_bb"] = _fmt_bb(s.amount) if s.amount > 0 else "-"
-                    row["pot_before_bb"] = _fmt_bb(s.pot_before)
-                    timeline_rows.append(row)
-                st.dataframe(pd.DataFrame(timeline_rows), width="stretch", hide_index=True)
+            render_play_tab(rows, play_as, session_id)
 
     with tab_analytics:
-        summary = fetch_leak_summary(db_path=PROGRESS_DB)
-        if not summary:
-            st.info("No logged decisions in `data/user_progress.duckdb` yet.")
-        else:
-            df = pd.DataFrame(
-                summary,
-                columns=["pot_type", "flop_bucket", "divergence_label", "total"],
-            )
-            st.dataframe(df, width="stretch", hide_index=True)
-            st.bar_chart(df, x="divergence_label", y="total")
-
-            if st.button("Export Decisions CSV"):
-                exported = export_decisions_csv(out_csv=EXPORT_CSV, db_path=PROGRESS_DB)
-                st.success(f"Exported {exported} rows to `{EXPORT_CSV}`.")
+        render_analytics_tab()
 
 
 if __name__ == "__main__":

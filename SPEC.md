@@ -37,8 +37,9 @@ To prevent corpus index rebuilds from overwriting personal training history, sto
 
 ### C. Replay State Machine & Divergence Matrix (`core/replay_engine.py` — Milestone 3)
 - Default quiz mode fast-forwards preflop to the filtered Flop spot (with an optional Preflop quiz toggle).
-- Postflop bet/raise sizing buckets (% of pot before bet):
-  - `Small` (`< 45%`), `Medium` (`45%–85%`), `Large` (`85%–115%`), `Overbet` (`> 115%` or all-in).
+- Postflop bet/raise sizing buckets (% of pot; a raise counts the chips on top of the call, over the pot after calling):
+  - `Small` (`< 45%`), `Medium` (`45%–85%`), `Large` (`85%–115%`), `Overbet` (`> 115%`). All-ins are bucketed by their real size.
+- Preflop raises match when the raise-to is within 1.5x of the pro's.
 - Divergence labels:
   - `EXACT_MATCH`
   - `SIZING_DIFF_UNDERSIZED` / `SIZING_DIFF_OVERSIZED`
@@ -46,4 +47,5 @@ To prevent corpus index rebuilds from overwriting personal training history, sto
   - `PASSIVE_OVERFOLD` (folded when pro called/raised)
   - `LOOSE_STATION` (called/raised when pro folded)
   - `AGGRESSIVE_OVERBLUFF_OR_THIN` (bet/raised when pro checked/called)
-- **Snap-Back Continuation**: On divergence, user can either adopt the pro's historical action to continue practicing Turn/River with opponent cards hidden, or reveal all 6 hole cards and move to the next hand.
+- **Snap-Back Continuation**: After each graded decision, `Continue` follows the pro's historical action to the hero's next decision with opponent cards hidden. `Show all cards` reveals all 6 hands, and later decisions in that hand are not logged.
+- **Spot dealing**: `Next hand` picks a random hand matching the filters and a seat with a postflop decision (optionally only Pluribus's seat).
