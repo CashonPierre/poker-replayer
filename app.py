@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import json
 import math
+from collections import Counter
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 import duckdb
@@ -14,15 +16,17 @@ import pandas as pd
 import streamlit as st
 
 from core.drill import (
-    LABEL_TEXT,
     SUIT_GLYPHS,
     basic_choices,
     bet_choices,
+    describe_decision,
     fmt_bb,
+    label_text,
     next_decision,
-    past_tense,
     pick_spot,
+    pretty_cards,
     tell_story,
+    watch_stops,
 )
 from core.flop_tagger import canonicalize_flop
 from core.progress_store import (
@@ -31,11 +35,26 @@ from core.progress_store import (
     log_decision,
     set_snap_back_mode,
 )
+from core.ranges import (
+    BIG_BET,
+    MIN_SIZES,
+    SMALL_BET,
+    STRENGTHS,
+    Spot,
+    bet_sizes,
+    describe_spots,
+    grid_hands,
+    similar_spots,
+    size_split,
+    winning_seats,
+)
 from core.replay_engine import (
+    AGGRESSIVE_ACTIONS,
     DECISION_ACTIONS,
     build_replay_steps,
     grade_divergence,
     parse_actions_json,
+    share_of_pot,
     validate_decision,
 )
 
@@ -47,6 +66,9 @@ EXPORT_CSV = Path("data/exports/decision_logs.csv")
 BB_SIZE = 100.0
 SB_SIZE = 50.0
 STARTING_STACK_CHIPS = 10000.0
+BIG_BETS = "big"  # picker choice: every big bet, whatever the hand
+WATCH_BUTTONS = 8  # hands offered per action before "Show all"
+MIN_ROW_FOR_PERCENT = 10  # smaller table rows show counts: "5 of 5" claims less than "100%"
 
 POS_LABELS_BY_COUNT: dict[int, dict[int, str]] = {
     2: {1: "BTN/SB", 2: "BB"},
@@ -81,7 +103,9 @@ def load_corpus_rows(
     flop_bucket: str,
     canonical_flop: str,
     min_players: int,
+    all_hands: bool = False,
 ) -> list[dict[str, Any]]:
+    """Hands that saw a flop and match the filters, or every hand with `all_hands`."""
     if not CORPUS_DB.exists():
         return []
 
@@ -98,6 +122,8 @@ def load_corpus_rows(
         clauses.append("LOWER(canonical_flop) LIKE ?")
         params.append(f"%{canonical_flop.strip().lower()}%")
 
+    if all_hands:
+        clauses, params = ["TRUE"], []
     where_sql = " AND ".join(clauses)
     con = duckdb.connect(str(CORPUS_DB), read_only=True)
     try:
@@ -115,6 +141,16 @@ def load_corpus_rows(
         )
         cols = [d[0] for d in cur.description]
         return [dict(zip(cols, row)) for row in cur.fetchall()]
+    finally:
+        con.close()
+
+
+def load_hand(hand_id: str) -> dict[str, Any]:
+    """One hand by id, whatever the sidebar filters are."""
+    con = duckdb.connect(str(CORPUS_DB), read_only=True)
+    try:
+        cur = con.execute("SELECT * FROM hands WHERE hand_id = ?", [hand_id])
+        return dict(zip([d[0] for d in cur.description], cur.fetchone()))
     finally:
         con.close()
 
@@ -142,6 +178,45 @@ def load_filter_options() -> tuple[list[str], list[str]]:
         return (["ALL", *pot_types], ["ALL", *buckets])
     finally:
         con.close()
+
+
+def _spots_version() -> tuple[float, ...]:
+    """Changes whenever the index or the code that builds spots does."""
+    sources = [CORPUS_DB, *sorted((Path(__file__).parent / "core").glob("*.py"))]
+    return tuple(p.stat().st_mtime for p in sources)
+
+
+@st.cache_resource(show_spinner="Reading how every hand was played…", max_entries=1)
+def load_spots(version: tuple[float, ...]) -> list[Spot]:
+    """
+    Every decision in the corpus, including hands that ended preflop.
+    `version` is only a cache key: without it, a running app keeps spots built by older code.
+    """
+    con = duckdb.connect(str(CORPUS_DB), read_only=True)
+    try:
+        cur = con.execute(
+            "SELECT hand_id, num_players, players_json, pot_type, flop_bucket, "
+            "actions_json, hole_cards_json FROM hands"
+        )
+        cols = [d[0] for d in cur.description]
+        hands = [dict(zip(cols, row)) for row in cur.fetchall()]
+    finally:
+        con.close()
+    spots: list[Spot] = []
+    for hand in hands:
+        num_players = int(hand["num_players"])
+        steps = _build_steps(parse_actions_json(hand["actions_json"]), num_players)
+        spots += describe_spots(hand, steps, POS_LABELS_BY_COUNT.get(num_players, {}))
+    return spots
+
+
+def _build_steps(actions: list[str], num_players: int) -> list[Any]:
+    return build_replay_steps(
+        actions,
+        initial_pot=SB_SIZE + BB_SIZE,
+        initial_committed={1: SB_SIZE, 2: BB_SIZE},
+        starting_stacks=[STARTING_STACK_CHIPS] * num_players,
+    )
 
 
 def _extract_board_cards(actions: list[str], step_idx: int) -> list[str]:
@@ -233,7 +308,7 @@ def _compute_table_state(
             if s.street == "PREFLOP":
                 live_pfa_seat = seat
 
-    if steps and steps[step_idx].action_type == "DEAL_BOARD":
+    if step_idx < len(steps) and steps[step_idx].action_type == "DEAL_BOARD":
         street_bets.clear()
         last_action.clear()
         last_action.update({f: "FOLDED" for f in folded})
@@ -253,6 +328,7 @@ def render_poker_table(
     pot_before: float,
     active_seat: int | None,
     reveal_all_holes: bool,
+    hero_name: str = "You",
 ) -> None:
     folded, street_bets, last_action, stacks, live_pfa_seat = _compute_table_state(
         steps, step_idx, num_players
@@ -298,7 +374,7 @@ def render_poker_table(
             players[seat - 1] if 0 <= seat - 1 < len(players) else f"Seat {seat}"
         )
         if is_hero:
-            player_name = "You"
+            player_name = hero_name
         pos_label = pos_map.get(seat, f"P{seat}")
         is_active = active_seat == seat
 
@@ -611,6 +687,19 @@ PAGE_CSS = """
 </style>
 """
 
+# A switch clicked with the mouse keeps the keyboard focus and would swallow the Enter shortcut.
+RELEASE_FOCUS_JS = """
+<script>
+  if (!window.pokerReleaseFocus) {
+    window.pokerReleaseFocus = true;
+    document.addEventListener("click", (e) => {
+      const toggle = e.detail > 0 && e.target.closest('button[role="radio"]');
+      if (toggle) setTimeout(() => toggle.blur(), 0);
+    }, true);  // capture: the switch stops the click from bubbling up
+  }
+</script>
+"""
+
 POT_TYPE_TEXT = {
     "ALL": "Any pot",
     "LIMP": "Limped pot",
@@ -621,6 +710,7 @@ POT_TYPE_TEXT = {
 ANY_SEAT = "Anyone who sees the flop"
 BOT_NAME = "Pluribus"
 ONLY_BOT = "Only Pluribus (the AI)"
+WHOLE_HANDS, PREFLOP = "Whole hands", "Preflop"
 
 
 def _texture_text(bucket: str) -> str:
@@ -636,6 +726,7 @@ def _texture_text(bucket: str) -> str:
 
 
 def _open_spot(hand_id: str, seat: int) -> None:
+    st.session_state["watch"] = None
     st.session_state["hand_id"] = hand_id
     st.session_state["hero_seat"] = seat
     st.session_state["step_idx"] = None  # the page starts at the hero's first decision
@@ -646,9 +737,11 @@ def _deal_next_hand(rows: list[dict[str, Any]], play_as: str) -> None:
     played = st.session_state.setdefault("played", set())
     if st.session_state.get("hand_id"):
         played.add(st.session_state["hand_id"])
-    spot = pick_spot(rows, player=BOT_NAME if play_as == ONLY_BOT else None, avoid=played)
+    preflop = st.session_state.get("practice") == PREFLOP
+    player = BOT_NAME if play_as == ONLY_BOT else None
+    spot = pick_spot(rows, player=player, avoid=played, preflop=preflop)
     if spot is None:  # nothing fits the seat preference; any seat beats an empty screen
-        spot = pick_spot(rows) or (rows[0]["hand_id"], 1)
+        spot = pick_spot(rows, preflop=preflop) or (rows[0]["hand_id"], 1)
     _open_spot(*spot)
 
 
@@ -669,6 +762,40 @@ def _mark_seen(seen_key: tuple[str, int], up_to: int) -> None:
     """Remember how much of the hand this hero has seen; earlier spots are no longer a test."""
     seen = st.session_state.setdefault("seen_steps", {})
     seen[seen_key] = max(seen.get(seen_key, 0), up_to)
+
+
+def _watch_hand(spot: Spot, row_key: str) -> None:
+    """Leave the quiz screen to watch another hand. The hero's own spot stays as it is."""
+    hand = load_hand(spot.hand_id)
+    steps = _build_steps(parse_actions_json(hand["actions_json"]), int(hand["num_players"]))
+    players = json.loads(hand["players_json"])
+    st.session_state["watch"] = {
+        "hand_id": spot.hand_id,
+        "seat": players.index(spot.player) + 1,
+        "compared": spot.step_index,
+        "at": watch_stops(steps, spot.step_index)[0],
+        "keep": ["range_who", row_key],
+    }
+    # Every card is shown, so this hand can no longer be a fair test.
+    st.session_state.setdefault("played", set()).add(spot.hand_id)
+    for seat in range(1, len(players) + 1):
+        _mark_seen((spot.hand_id, seat), len(steps))
+
+
+def _watch_go(at: int) -> None:
+    st.session_state["watch"]["at"] = at
+
+
+def _keep_controls(keys: list[str]) -> None:
+    """Set again the controls that are off screen; otherwise Streamlit resets them on return."""
+    for key in keys:
+        if key in st.session_state:
+            st.session_state[key] = st.session_state[key]
+
+
+def _stop_watching() -> None:
+    _keep_controls(st.session_state["watch"]["keep"])
+    st.session_state["watch"] = None
 
 
 def _decide(
@@ -735,8 +862,10 @@ def _decide(
     _mark_seen(seen_key, step.index + 1)
     st.session_state["feedback"] = {
         "label": grading.label,
-        "you": past_tense(grading.user_action, amount),
-        "pro": past_tense(step.action_type, step.amount),
+        "you": describe_decision(step, grading.user_action, amount),
+        "pro": describe_decision(step, step.action_type, step.amount),
+        "same_size": step.action_type not in AGGRESSIVE_ACTIONS or amount == step.amount,
+        "amount": amount if grading.user_action in AGGRESSIVE_ACTIONS else None,
         "row_id": row_id,
         "revealed": False,
     }
@@ -788,16 +917,357 @@ def _render_choices(step: Any, args: tuple[Any, ...]) -> None:
             )
 
 
-def _render_feedback(feedback: dict[str, Any], pro_name: str, hand_goes_on: bool) -> None:
-    text = f"**{LABEL_TEXT[feedback['label']]}.** You {feedback['you']}. {pro_name} {feedback['pro']}."
+def _render_feedback(feedback: dict[str, Any], player_name: str, hand_goes_on: bool) -> None:
+    headline = label_text(feedback["label"], player_name)
+    if feedback["label"] == "EXACT_MATCH" and not feedback["same_size"]:
+        headline = f"Same play as {player_name}, close in size"
+    text = f"**{headline}.** You {feedback['you']}. In this hand, {player_name} {feedback['pro']}."
     if hand_goes_on and feedback["label"] != "EXACT_MATCH":
-        text += " The hand continues with the pro's play."
+        text += f" The hand continues with {player_name}'s play."
     if feedback["row_id"] is None:
         text += " _(Practice only, not counted.)_"
     if feedback["label"] == "EXACT_MATCH":
         st.success(text, icon=":material/check_circle:")
     else:
         st.warning(text, icon=":material/compare_arrows:")
+
+
+def _render_preflop_grid(spots: list[Spot], my_cards: str, names: dict[str, str]) -> None:
+    """13x13 starting-hand chart, each cell split by how often the hand was raised, called or folded."""
+    by_hand: dict[str, Counter] = {}
+    for s in spots:
+        by_hand.setdefault(s.cards, Counter())[s.action] += 1
+
+    cells = []
+    for row in grid_hands():
+        for hand in row:
+            counts = by_hand.get(hand, Counter())
+            total = sum(counts.values())
+            style, tip = "", f"{hand}: not seen here"
+            if total:
+                raised = 100 * counts["RAISE"] / total
+                played = raised + 100 * counts["CALL"] / total
+                style = (
+                    f"background:linear-gradient(90deg,#c2410c {raised:.0f}%,"
+                    f"#15803d {raised:.0f}% {played:.0f}%,#334155 {played:.0f}%);color:#fff"
+                )
+                parts = [f"{names[a]} {counts[a]}" for a in names if counts[a]]
+                tip = f"{hand}: {', '.join(parts)} of {total}"
+            mine = " mine" if hand == my_cards else ""
+            cells.append(f'<div class="rc{mine}" style="{style}" title="{tip}">{hand}</div>')
+    legend = "".join(
+        f'<span><i style="background:{color}"></i>{names[action]}</span>'
+        for action, color in (("RAISE", "#c2410c"), ("CALL", "#15803d"), ("FOLD", "#334155"))
+        if action in names
+    )
+    st.html(
+        f"""
+        <style>
+          .rgrid {{ display:grid; grid-template-columns:repeat(13,1fr); gap:2px; max-width:640px; }}
+          .rc {{ font:600 11px/1 ui-sans-serif,system-ui,sans-serif; text-align:center;
+                 padding:9px 0; border-radius:3px; background:rgba(128,128,128,.12);
+                 color:rgba(128,128,128,.8); }}
+          .rc.mine {{ outline:3px solid #facc15; outline-offset:-1px; }}
+          .rlegend {{ display:flex; gap:16px; font-size:.85rem; margin-top:8px; }}
+          .rlegend i {{ display:inline-block; width:11px; height:11px; border-radius:3px;
+                        margin-right:5px; }}
+          @media (max-width:520px) {{ .rc {{ font-size:8px; padding:6px 0; }} }}
+        </style>
+        <div class="rgrid">{"".join(cells)}</div>
+        <div class="rlegend">{legend}<span><i style="border:2px solid #facc15"></i>Your hand</span></div>
+        """
+    )
+
+
+def _size_line(
+    spots: list[Spot], step: Any, my_amount: float | None, player_name: str, verb: str
+) -> str:
+    """How big the bets or raises were, next to the hero's and the original player's."""
+    if not any(s.size is not None for s in spots):
+        return ""
+    sizes = bet_sizes(spots)
+    preflop = step.street == "PREFLOP"
+    if not sizes:
+        text = f"Too few {verb}s here to say what size is usual."
+    elif preflop:
+        low, high = (sizes[round(q * (len(sizes) - 1))] for q in (0.1, 0.9))
+        text = f"When they {verb}: usually to **{fmt_bb(median(sizes))}**"
+        text += f", mostly {fmt_bb(low)} to {fmt_bb(high)}." if low < high else "."
+    else:
+        small, medium, big = size_split(sizes)
+        text = (
+            f"When they {verb}: small **{small:.0%}** · medium **{medium:.0%}** · big **{big:.0%}**."
+        )
+
+    amounts = {"You": my_amount}
+    amounts[player_name] = step.amount if step.action_type in AGGRESSIVE_ACTIONS else None
+    past = "bet" if verb == "bet" else "raised"
+    told = [
+        f"{who} {past} " + (f"to {fmt_bb(x)}" if preflop else f"{share_of_pot(step, x):.0%}")
+        for who, x in amounts.items()
+        if x is not None
+    ]
+    return f"{text} {', '.join(told)}." if told else text
+
+
+def _render_strength_table(spots: list[Spot], my_strength: str, names: dict[str, str]) -> None:
+    """One row per hand strength: how often each action was chosen, and with which hands."""
+
+    def examples(group: list[Spot], action: str) -> str:
+        counts = Counter(s.cards for s in group if s.action == action)
+        ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        return ", ".join(cards for cards, _ in ranked)
+
+    def rate(count: int, total: int) -> str:
+        if total < MIN_ROW_FOR_PERCENT:
+            return f"{count} of {total}"
+        share = f"{count / total:.0%}"
+        return f'<div class="sbar"><i><b style="width:{share}"></b></i>{share}</div>'
+
+    size_help = f"The middle size, as a share of the pot. Blank with fewer than {MIN_SIZES}."
+    head = ["They held", "Times", *names.values()]
+    head_html = "".join(f"<th>{h}</th>" for h in head)
+    head_html += f'<th title="{size_help}">Usual size</th>'
+    head_html += "".join(f"<th>Hands: {name.lower()}</th>" for name in names.values())
+
+    rows = []
+    for strength in STRENGTHS:
+        group = [s for s in spots if s.strength == strength]
+        if not group:
+            continue
+        mine = strength == my_strength
+        sizes = bet_sizes(group)
+        cells = [strength + (" (you)" if mine else ""), str(len(group))]
+        cells += [rate(sum(s.action == a for s in group), len(group)) for a in names]
+        cells.append(f"{median(sizes):.0%}" if sizes else "")
+        html = "".join(f"<td>{c}</td>" for c in cells)
+        html += "".join(f'<td class="hands">{examples(group, a)}</td>' for a in names)
+        rows.append(f"<tr{' class=mine' if mine else ''}>{html}</tr>")
+    st.html(
+        f"""
+        <style>
+          .swrap {{ overflow-x:auto; border:1px solid rgba(128,128,128,.25); border-radius:8px; }}
+          .stab {{ border-collapse:collapse; width:100%; font-size:.85rem; }}
+          .stab th, .stab td {{ padding:8px 7px; text-align:left; white-space:nowrap;
+                                border-bottom:1px solid rgba(128,128,128,.2); }}
+          .stab tr:last-child td {{ border-bottom:0; }}
+          .stab th {{ font-weight:400; opacity:.7; background:rgba(128,128,128,.08); }}
+          .stab td.hands {{ white-space:normal; min-width:80px; }}
+          .stab tr.mine td {{ font-weight:600; background:rgba(250,204,21,.14); }}
+          .sbar {{ display:flex; align-items:center; gap:6px; }}
+          .sbar i {{ width:28px; height:6px; border-radius:3px; overflow:hidden;
+                     background:rgba(128,128,128,.2); }}
+          .sbar b {{ display:block; height:100%; background:#b8434a; }}
+        </style>
+        <div class="swrap"><table class="stab"><thead><tr>{head_html}</tr></thead>
+        <tbody>{"".join(rows)}</tbody></table></div>
+        """
+    )
+
+
+def _render_hands_behind(spots: list[Spot], names: dict[str, str]) -> None:
+    """The real hands behind the table, since a hand's strength depends on its board."""
+    ranked = sorted(spots, key=lambda s: (STRENGTHS.index(s.strength), s.action, s.cards))
+    with st.expander("See each hand with its board"):
+        st.dataframe(
+            pd.DataFrame(
+                {
+                    "Made": s.strength,
+                    "Hand": pretty_cards("".join(s.hole)),
+                    "Board": pretty_cards("".join(s.board)),
+                    "Played": names[s.action],
+                    "Size": s.size,
+                    "Player": s.player,
+                    "Hand ID": s.hand_id,
+                }
+                for s in ranked
+            ),
+            hide_index=True,
+            column_config={
+                "Size": st.column_config.NumberColumn(format="percent", help="Share of the pot.")
+            },
+        )
+
+
+def _render_watch_picker(spots: list[Spot], mine: Spot, names: dict[str, str]) -> None:
+    """A button for each hand in one row of the table, or each big bet, to watch how it was played."""
+    rows = [x for x in STRENGTHS if any(s.strength == x for s in spots)]
+    big = [s for s in spots if s.size is not None and s.size > BIG_BET]
+    big_label = f"All big {names['RAISE'].lower()}s ({len(big)})"
+    row_key = f"watch_row_{mine.hand_id}_{mine.step_index}"
+    if st.session_state.get(row_key) not in ([*rows, BIG_BETS] if big else rows):
+        st.session_state[row_key] = mine.strength if mine.strength in rows else rows[0]
+    st.markdown("##### Watch how they played it")
+    choice = st.selectbox(
+        "They held", [*rows, BIG_BETS] if big else rows, key=row_key, width=260,
+        format_func=lambda x: big_label if x == BIG_BETS else x + (" (you)" if x == mine.strength else ""),
+    )
+    if choice == BIG_BETS:
+        groups = {x: [s for s in big if s.strength == x] for x in rows}
+    else:
+        groups = {
+            name: [s for s in spots if s.strength == choice and s.action == action]
+            for action, name in names.items()
+        }
+    for name, group in groups.items():
+        if not group:
+            continue
+        group.sort(key=lambda s: (-(s.size or 0), s.cards, s.hand_id))  # biggest bets first
+        show_all = f"{row_key}_{choice}_{name}_all"
+        shown = group if st.session_state.get(show_all) else group[:WATCH_BUTTONS]
+        st.caption(f"{name} ({len(group)})")
+        with st.container(horizontal=True, gap="xsmall", key=f"watch_{name}"):
+            for s in shown:
+                hole, board = pretty_cards("".join(s.hole)), pretty_cards("".join(s.board))
+                st.button(
+                    f"{hole} on {board}" + (f" · {s.size:.0%}" if s.size is not None else ""),
+                    key=f"watch_{s.hand_id}_{s.step_index}",
+                    on_click=_watch_hand, args=(s, row_key),
+                )
+            if len(shown) < len(group):
+                st.button(
+                    f"Show all {len(group)}", key=f"more_{name}", type="tertiary",
+                    on_click=st.session_state.__setitem__, args=(show_all, True),
+                )
+
+
+def render_watch() -> None:
+    """Another hand from the table, move by move, with every card face up."""
+    watch = st.session_state["watch"]
+    _keep_controls(watch["keep"])
+
+    hand = load_hand(watch["hand_id"])
+    actions = parse_actions_json(hand["actions_json"])
+    players = json.loads(hand["players_json"])
+    holes = json.loads(hand["hole_cards_json"])
+    num_players = int(hand["num_players"])
+    positions = POS_LABELS_BY_COUNT.get(num_players, {})
+    steps = _build_steps(actions, num_players)
+    stops = watch_stops(steps, watch["compared"])
+    at, seat = watch["at"], watch["seat"]
+    i = stops.index(at)
+    step = steps[at]
+    player = players[seat - 1]
+
+    st.markdown(
+        f"Watching **{player}**'s hand from **{positions.get(seat, seat)}** &nbsp;·&nbsp; "
+        f"{POT_TYPE_TEXT.get(hand['pot_type'], hand['pot_type'])} &nbsp;·&nbsp; "
+        f"Move {i + 1} of {len(stops)} &nbsp;·&nbsp; Not counted in your score"
+    )
+    latest = tell_story(steps[stops[i - 1] + 1 if i else 0 : at + 1], positions)
+    st.html(f'<div class="story">{latest}</div>')
+
+    board = _extract_board_cards(actions, at)
+    so_far = steps[: at + 1]
+    render_poker_table(
+        num_players=num_players,
+        players=players,
+        hero_seat=seat,
+        holes=holes,
+        board_cards=board,
+        steps=so_far,
+        step_idx=len(so_far),
+        street=step.street,
+        pot_before=step.pot_before + step.delta,
+        active_seat=None,
+        reveal_all_holes=True,
+        hero_name=player,
+    )
+
+    if at == watch["compared"]:
+        st.info("This is the move counted in the table.", icon=":material/target:")
+    last = i == len(stops) - 1
+    if last:
+        folded = _compute_table_state(so_far, len(so_far), num_players)[0]
+        live = [s for s in range(1, num_players + 1) if s not in folded]
+        winners = live
+        if len(live) > 1:
+            winners = winning_seats({s: holes[str(s)] for s in live}, board) if len(board) == 5 else []
+        if winners:
+            who = " and ".join(f"{players[s - 1]} ({positions.get(s, s)})" for s in winners)
+            how = "everyone else folded" if len(live) == 1 else "best hand at showdown"
+            st.success(f"**{who} {'split' if len(winners) > 1 else 'wins'} the pot**, {how}.")
+
+    with st.container(horizontal=True, key="watch_controls"):
+        if not last:
+            st.button(
+                "Next", key="watch_next", type="primary", shortcut="Right",
+                on_click=_watch_go, args=(stops[i + 1],),
+            )
+        st.button(
+            "Previous", key="watch_previous", disabled=i == 0, shortcut="Left",
+            on_click=_watch_go, args=(stops[max(0, i - 1)],),
+        )
+        if at != watch["compared"]:
+            st.button(
+                "Jump to the move in the table", key="watch_jump",
+                on_click=_watch_go, args=(watch["compared"],),
+            )
+        st.button(
+            "Back to my hand", key="watch_stop", icon=":material/undo:",
+            type="primary" if last else "secondary", shortcut="B",
+            on_click=_stop_watching,
+        )
+    st.caption(f"So far: {tell_story(so_far, positions)}")
+
+
+def render_ranges(
+    hand: dict[str, Any],
+    steps: list[Any],
+    step: Any,
+    positions: dict[int, str],
+    my_amount: float | None,
+    player_name: str,
+) -> None:
+    """What other hands were played which way in spots like this one."""
+    mine = next(
+        (s for s in describe_spots(hand, steps, positions) if s.step_index == step.index), None
+    )
+    if mine is None:
+        return
+    st.markdown("##### What they play this way")
+    who = st.segmented_control(
+        "Whose hands", ["Everyone", BOT_NAME], default="Everyone", required=True,
+        key="range_who", label_visibility="collapsed",
+    )
+    pool = load_spots(_spots_version())
+    if who == BOT_NAME:
+        pool = [s for s in pool if s.player == BOT_NAME]
+    spots, description = similar_spots(mine, pool)
+    if not spots:
+        st.caption("No similar spots in the data.")
+        return
+
+    facing_bet = step.facing > step.committed
+    names = {
+        "RAISE": "Raise" if step.facing > 0 else "Bet",
+        "CALL": "Call" if facing_bet else "Check",
+    }
+    if facing_bet:
+        names["FOLD"] = "Fold"
+    totals = Counter(s.action for s in spots)
+    summary = " · ".join(f"**{names[a]} {totals[a] / len(spots):.0%}**" for a in names)
+    st.markdown(f"{summary} &nbsp; across {len(spots):,} decisions")
+    size_line = _size_line(spots, step, my_amount, player_name, names["RAISE"].lower())
+    if size_line:
+        st.markdown(size_line)
+    warning = " Very few examples, so treat this as a hint." if len(spots) < 40 else ""
+    st.caption(
+        f"Matched on: {description}. The hand you're playing is not counted.{warning} "
+        "This is what's common, not proof of what's best."
+    )
+
+    if step.street == "PREFLOP":
+        _render_preflop_grid(spots, mine.cards, names)
+    else:
+        _render_strength_table(spots, mine.strength, names)
+        st.caption(
+            "Each hand is rated on its own board, so 77 can be a full house in one hand "
+            "and a weaker pair in another. Sizes are a share of the pot: small is up to "
+            f"{SMALL_BET:.0%}, big is over {BIG_BET:.0%}."
+        )
+        _render_watch_picker(spots, mine, names)
+        _render_hands_behind(spots, names)
 
 
 def render_play_tab(rows: list[dict[str, Any]], play_as: str, session_id: str) -> None:
@@ -813,13 +1283,8 @@ def render_play_tab(rows: list[dict[str, Any]], play_as: str, session_id: str) -
     pos_map = POS_LABELS_BY_COUNT.get(num_players, {})
     position = pos_map.get(hero_seat, f"p{hero_seat}")
     names = {**pos_map, hero_seat: "You"}
-    pro_name = players[hero_seat - 1] if hero_seat <= len(players) else "The pro"
-    steps = build_replay_steps(
-        actions,
-        initial_pot=SB_SIZE + BB_SIZE,
-        initial_committed={1: SB_SIZE, 2: BB_SIZE},
-        starting_stacks=[STARTING_STACK_CHIPS] * num_players,
-    )
+    player_name = players[hero_seat - 1] if hero_seat <= len(players) else "the original player"
+    steps = _build_steps(actions, num_players)
     last_step = len(steps) - 1
 
     if st.session_state.get("step_idx") is None:
@@ -832,14 +1297,15 @@ def render_play_tab(rows: list[dict[str, Any]], play_as: str, session_id: str) -
     is_hero_turn = step.actor_seat == hero_seat and step.action_type in DECISION_ACTIONS
     following = next_decision(steps, hero_seat, after=step_idx)
     hand_over = step_idx == last_step and not (is_hero_turn and not feedback)
-    # Cards turn over when asked for, or once the hand has been played out.
-    reveal_all_holes = hand_over or bool(feedback and feedback["revealed"])
+    # Cards turn over when asked for, or once the hero has nothing left to decide.
+    hero_done = following is None and (bool(feedback) or not is_hero_turn)
+    reveal_all_holes = hero_done or bool(feedback and feedback["revealed"])
     if hand_over:
         _mark_seen(seen_key, last_step + 1)
 
     # Header: who you are, plus only what a player at the table would know by now.
     flop_step = next((s.index for s in steps if s.action_type == "DEAL_BOARD"), last_step + 1)
-    facts = [f"Playing **{pro_name}**'s hand from **{position}**"]
+    facts = [f"Playing **{player_name}**'s hand from **{position}**"]
     if step_idx >= flop_step:
         facts.append(POT_TYPE_TEXT.get(hand["pot_type"], hand["pot_type"]))
         facts.append(f"{hand['players_saw_flop']} players saw the flop")
@@ -885,25 +1351,37 @@ def render_play_tab(rows: list[dict[str, Any]], play_as: str, session_id: str) -
         st.error(problem)
 
     if feedback:
-        _render_feedback(feedback, pro_name, hand_goes_on=following is not None)
+        _render_feedback(feedback, player_name, hand_goes_on=following is not None)
+        # In preflop practice Enter deals the next hand as soon as the preflop part is over.
+        preflop_done = (
+            st.session_state.get("practice") == PREFLOP
+            and step.street == "PREFLOP"
+            and (following is None or steps[following].street != "PREFLOP")
+        )
+        next_first = preflop_done or step_idx == last_step
+        look = {} if next_first else {"type": "primary", "shortcut": "Enter"}
         with st.container(horizontal=True, key="after_decision"):
+            if next_first:
+                next_hand_button(primary=True)
             if following is not None:
                 st.button(
-                    "Continue", key="continue", type="primary", shortcut="Enter",
-                    on_click=_go_to_step, args=(following,),
+                    "Play the flop" if preflop_done else "Continue", key="continue",
+                    on_click=_go_to_step, args=(following,), **look,
                 )
             elif step_idx < last_step:
                 st.button(
-                    "See how it ended", key="continue", type="primary", shortcut="Enter",
-                    on_click=_go_to_step, args=(last_step,),
+                    "See how it ended", key="continue",
+                    on_click=_go_to_step, args=(last_step,), **look,
                 )
-            next_hand_button(primary=step_idx == last_step)
+            if not next_first:
+                next_hand_button(primary=False)
             if not reveal_all_holes:
                 st.button(
                     "Show all cards", key="reveal", type="tertiary",
                     help="Later decisions in this hand won't count.",
                     on_click=_reveal_cards, args=(seen_key, last_step),
                 )
+        render_ranges(hand, steps, step, pos_map, feedback.get("amount"), player_name)
     elif is_hero_turn:
         if st.session_state["seen_steps"][seen_key] > step_idx:
             st.caption("You have already seen this answer, so this attempt won't count.")
@@ -931,7 +1409,7 @@ def render_play_tab(rows: list[dict[str, Any]], play_as: str, session_id: str) -
                     on_click=_go_to_step, args=(target,),
                 )
         if is_hero_turn and not feedback:
-            st.caption("This step is your decision, so the pro's play is hidden.")
+            st.caption("This step is your decision, so the original play is hidden.")
         else:
             st.caption(f"This step: {_describe_step(step, hero_seat, reveal_all_holes)}")
         if st.toggle("Show the full hand (spoiler)", key=f"timeline_{hand_id}_{hero_seat}"):
@@ -965,7 +1443,7 @@ def render_analytics_tab() -> None:
 
     col1, col2, col3 = st.columns(3)
     col1.metric("Decisions", len(df))
-    col2.metric("Matched the pro", f"{df['matched'].mean():.0%}")
+    col2.metric("Matched the original play", f"{df['matched'].mean():.0%}")
     col3.metric("Hands played", df["hand_id"].nunique())
     if len(df) < 50:
         st.caption(
@@ -973,8 +1451,8 @@ def render_analytics_tab() -> None:
         )
 
     if not misses.empty:
-        st.markdown("##### Where you differ from the pro")
-        counts = misses["divergence_label"].map(lambda x: LABEL_TEXT.get(x, x)).value_counts()
+        st.markdown("##### Where you played differently")
+        counts = misses["divergence_label"].map(label_text).value_counts()
         st.dataframe(
             pd.DataFrame({"Difference": counts.index, "Times": counts.values}),
             hide_index=True,
@@ -986,11 +1464,14 @@ def render_analytics_tab() -> None:
         )
 
     st.markdown("##### Match rate by spot")
+    preflop = df["street"] == "PREFLOP"  # the pot and flop were not known yet
     group_names = {
         "Street": df["street"].str.title(),
         "Position": df["hero_position"],
-        "Pot type": df["pot_type"].map(lambda x: POT_TYPE_TEXT.get(x, x)),
-        "Flop": df["flop_bucket"].map(_texture_text),
+        "Pot type": df["pot_type"].map(lambda x: POT_TYPE_TEXT.get(x, x)).mask(
+            preflop, "Before the flop"
+        ),
+        "Flop": df["flop_bucket"].map(_texture_text).mask(preflop, "Before the flop"),
     }
     by = st.segmented_control(
         "Group by", list(group_names), default="Street", required=True, label_visibility="collapsed"
@@ -1020,6 +1501,7 @@ def render_analytics_tab() -> None:
 def main() -> None:
     st.set_page_config(page_title="Poker Replayer", page_icon="♠", layout="wide")
     st.html(PAGE_CSS)
+    st.html(RELEASE_FOCUS_JS, unsafe_allow_javascript=True)
 
     if not CORPUS_DB.exists():
         st.warning(
@@ -1031,16 +1513,28 @@ def main() -> None:
     pot_options, bucket_options = load_filter_options()
     with st.sidebar:
         st.header("What to practise")
-        play_as = st.selectbox("Play as", [ANY_SEAT, ONLY_BOT])
-        pot_type = st.selectbox(
-            "Pot", pot_options, format_func=lambda x: POT_TYPE_TEXT.get(x, x)
+        practice = st.segmented_control(
+            "Practise", [WHOLE_HANDS, PREFLOP], default=WHOLE_HANDS, required=True, key="practice",
         )
-        flop_bucket = st.selectbox("Flop type", bucket_options, format_func=_texture_text)
-        min_players = st.slider("Players on the flop, at least", 2, 6, 2)
-        flop_search = st.text_input("Exact flop", placeholder="e.g. Kd7c2h")
-        rows = load_corpus_rows(
-            pot_type, flop_bucket, _flop_search_term(flop_search), min_players
+        preflop = practice == PREFLOP
+        play_as = st.selectbox(
+            "Play as", [ANY_SEAT, ONLY_BOT],
+            format_func=lambda x: "Anyone at the table" if preflop and x == ANY_SEAT else x,
         )
+        if preflop:
+            rows = load_corpus_rows("ALL", "ALL", "", 2, all_hands=True)
+            st.caption("Any hand can come up, so most should be folded, as at a real table.")
+        else:
+            st.caption("Only hands that reach the flop, so folding preflop is never the answer.")
+            pot_type = st.selectbox(
+                "Pot", pot_options, format_func=lambda x: POT_TYPE_TEXT.get(x, x)
+            )
+            flop_bucket = st.selectbox("Flop type", bucket_options, format_func=_texture_text)
+            min_players = st.slider("Players on the flop, at least", 2, 6, 2)
+            flop_search = st.text_input("Exact flop", placeholder="e.g. Kd7c2h")
+            rows = load_corpus_rows(
+                pot_type, flop_bucket, _flop_search_term(flop_search), min_players
+            )
         st.caption(f"{len(rows):,} hands match")
 
     tab_play, tab_analytics = st.tabs(["Play", "My leaks"])
@@ -1051,9 +1545,9 @@ def main() -> None:
             hand_ids = [r["hand_id"] for r in rows]
             if (
                 st.session_state.get("hand_id") not in hand_ids
-                or st.session_state.get("dealt_for") != play_as
+                or st.session_state.get("dealt_for") != (practice, play_as)
             ):
-                st.session_state["dealt_for"] = play_as
+                st.session_state["dealt_for"] = (practice, play_as)
                 _deal_next_hand(rows, play_as)
             players = json.loads(
                 next(r for r in rows if r["hand_id"] == st.session_state["hand_id"])["players_json"]
@@ -1073,7 +1567,10 @@ def main() -> None:
                     value="default",
                     help="A spot counts once per session. Use a new name to be tested on it again.",
                 )
-            render_play_tab(rows, play_as, session_id)
+            if st.session_state.get("watch"):
+                render_watch()
+            else:
+                render_play_tab(rows, play_as, session_id)
 
     with tab_analytics:
         render_analytics_tab()

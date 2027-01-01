@@ -8,7 +8,14 @@ import random
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-from core.replay_engine import DECISION_ACTIONS, ReplayStep, legal_actions, parse_actions_json
+from core.replay_engine import (
+    AGGRESSIVE_ACTIONS,
+    DECISION_ACTIONS,
+    ReplayStep,
+    legal_actions,
+    parse_actions_json,
+    share_of_pot,
+)
 
 SUIT_GLYPHS = {"s": "♠", "h": "♥", "d": "♦", "c": "♣"}
 POSTFLOP_SIZES = (0.33, 0.5, 0.75, 1.0, 1.5)
@@ -16,14 +23,14 @@ OPEN_SIZES_BB = (2.0, 2.5, 3.0, 4.0)
 RERAISE_MULTIPLES = (2.5, 3.0, 4.0)
 
 LABEL_TEXT = {
-    "EXACT_MATCH": "Same play as the pro",
-    "SIZING_DIFF_UNDERSIZED": "Right idea, but smaller than the pro",
-    "SIZING_DIFF_OVERSIZED": "Right idea, but bigger than the pro",
-    "PASSIVE_MISSED_AGGRESSION": "The pro was more aggressive",
-    "PASSIVE_OVERFOLD": "You folded, the pro continued",
-    "LOOSE_STATION": "You continued, the pro folded",
-    "AGGRESSIVE_OVERBLUFF_OR_THIN": "You were more aggressive than the pro",
-    "PASSIVE_DIFF": "Different from the pro",
+    "EXACT_MATCH": "Same play as {who}",
+    "SIZING_DIFF_UNDERSIZED": "Right idea, but smaller than {who}",
+    "SIZING_DIFF_OVERSIZED": "Right idea, but bigger than {who}",
+    "PASSIVE_MISSED_AGGRESSION": "{who} was more aggressive",
+    "PASSIVE_OVERFOLD": "You folded, {who} continued",
+    "LOOSE_STATION": "You continued, {who} folded",
+    "AGGRESSIVE_OVERBLUFF_OR_THIN": "You were more aggressive than {who}",
+    "PASSIVE_DIFF": "Different from {who}",
 }
 
 
@@ -34,6 +41,12 @@ class Choice:
     label: str
     action: str
     amount: float = 0.0
+
+
+def label_text(label: str, who: str = "the original player") -> str:
+    """Plain words for a grade, naming the player whose hand is being replayed."""
+    text = LABEL_TEXT.get(label, label).format(who=who)
+    return text[0].upper() + text[1:]
 
 
 def fmt_bb(chips: float, bb_size: float = 100.0) -> str:
@@ -86,6 +99,16 @@ def past_tense(action: str, amount: float = 0.0, bb_size: float = 100.0) -> str:
     }.get(action, action.lower())
 
 
+def describe_decision(
+    step: ReplayStep, action: str, amount: float = 0.0, bb_size: float = 100.0
+) -> str:
+    """Past-tense action, with postflop bets and raises also given as a share of the pot."""
+    text = past_tense(action, amount, bb_size)
+    if action in AGGRESSIVE_ACTIONS and step.street != "PREFLOP" and step.pot_before > 0:
+        text += f" ({share_of_pot(step, amount):.0%} of the pot)"
+    return text
+
+
 def pretty_cards(raw: str) -> str:
     cards = raw.replace(" ", "")
     return " ".join(
@@ -126,6 +149,12 @@ def tell_story(steps: Iterable[ReplayStep], names: dict[int, str], bb_size: floa
     return " · ".join(parts)
 
 
+def watch_stops(steps: list[ReplayStep], compared: int = -1) -> list[int]:
+    """Steps to pause at when watching: each board card and move. Folds are grouped, except `compared`."""
+    shown = [s for s in steps if s.action_type == "DEAL_BOARD" or s.action_type in DECISION_ACTIONS]
+    return [s.index for s in shown if s.action_type != "FOLD" or s is shown[-1] or s.index == compared]
+
+
 def next_decision(steps: list[ReplayStep], seat: int, after: int = -1) -> int | None:
     """Index of the seat's first decision after step `after`."""
     return next(
@@ -138,14 +167,15 @@ def next_decision(steps: list[ReplayStep], seat: int, after: int = -1) -> int | 
     )
 
 
-def seats_with_postflop_decision(actions: list[str]) -> list[int]:
+def seats_with_decision(actions: list[str], preflop: bool = False) -> list[int]:
+    """Seats that act after the flop, or before it when `preflop` is set (folding counts)."""
     seats: set[int] = set()
     flop_dealt = False
     for raw in actions:
         parts = raw.split()
         if raw.startswith("d db "):
             flop_dealt = True
-        elif flop_dealt and parts[0].startswith("p") and parts[1] in ("f", "fold", "cc", "cbr"):
+        elif flop_dealt != preflop and parts[0].startswith("p") and parts[1] in ("f", "fold", "cc", "cbr"):
             seats.add(int(parts[0][1:]))
     return sorted(seats)
 
@@ -155,9 +185,11 @@ def pick_spot(
     player: str | None = None,
     avoid: Iterable[str] = (),
     rng: random.Random | None = None,
+    preflop: bool = False,
 ) -> tuple[str, int] | None:
     """
-    Pick a random (hand_id, seat) where that seat has a postflop decision.
+    Pick a random (hand_id, seat) where that seat has a postflop decision, or with `preflop`
+    any seat that acted before the flop, so most hands dealt are folds as at a real table.
     `player` limits it to one player; hands in `avoid` come up only when nothing else is left.
     """
     rng = rng or random.Random()
@@ -165,7 +197,7 @@ def pick_spot(
     order = rng.sample(rows, len(rows))
     order.sort(key=lambda r: r["hand_id"] in avoid)
     for row in order:
-        seats = seats_with_postflop_decision(parse_actions_json(row["actions_json"]))
+        seats = seats_with_decision(parse_actions_json(row["actions_json"]), preflop)
         if player is not None:
             players = parse_actions_json(row["players_json"])
             seats = [s for s in seats if s <= len(players) and players[s - 1] == player]

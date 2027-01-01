@@ -5,7 +5,7 @@ Unit tests for the quiz helpers: bet presets, spot picking and hand narration.
 import json
 import random
 
-from core.drill import basic_choices, bet_choices, pick_spot, tell_story
+from core.drill import basic_choices, bet_choices, pick_spot, tell_story, watch_stops
 from core.replay_engine import build_replay_steps, validate_decision
 
 BLINDS = {"initial_pot": 150.0, "initial_committed": {1: 50.0, 2: 100.0}}
@@ -60,3 +60,20 @@ def test_pick_spot_wants_a_postflop_decision_and_fresh_hands():
     rows.append(_row("live2", live))
     assert {pick_spot(rows, avoid={"live"}, rng=rng)[0] for _ in range(20)} == {"live2"}
     assert pick_spot(rows, avoid={"live", "live2"}, rng=rng) is not None
+
+
+def test_preflop_practice_deals_folds_and_hands_without_a_flop():
+    rng = random.Random(1)
+    rows = [_row("no_flop", ["p3 f", "p1 cbr 300", "p2 f"]), _row("walk", ["p3 f", "p1 f"])]
+    assert pick_spot(rows, rng=rng) is None
+    found = {pick_spot(rows, rng=rng, preflop=True) for _ in range(60)}
+    assert found == {("no_flop", 1), ("no_flop", 2), ("no_flop", 3), ("walk", 1), ("walk", 3)}
+
+
+def test_watch_stops_group_folds_but_keep_the_compared_one():
+    steps = build_replay_steps(
+        ["d dh p1 AsKs", "p3 f", "p4 f", "p1 cbr 300", "p2 cc", "d db 2c7d9s", "p1 cbr 300", "p2 f"],
+        **BLINDS,
+    )
+    assert watch_stops(steps) == [3, 4, 5, 6, 7]  # the last move counts even when it is a fold
+    assert watch_stops(steps, compared=2) == [2, 3, 4, 5, 6, 7]

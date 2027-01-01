@@ -2,6 +2,7 @@
 End-to-end tests of the Streamlit quiz flow: spoilers, grading, logging and navigation.
 """
 
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -99,7 +100,7 @@ def test_opponent_cards_are_not_shown_while_dealing(app):
 
 def test_one_click_grades_and_continue_jumps_to_my_next_decision(app):
     _click(app, "Raise to 3 BB")
-    assert "Same play as the pro" in app.success[0].value
+    assert "Same play as Hero" in app.success[0].value
     assert app.session_state["step_idx"] == 10
 
     _click(app, "Continue")
@@ -114,6 +115,8 @@ def test_play_a_whole_hand_then_deal_the_next(app):
     for choice in ("Raise to 3 BB", "Bet 2 BB", "Raise to 12 BB", "Check"):
         _click(app, choice)
         assert not app.error
+        # Cards turn over right after my last decision, even though BB still has to act.
+        assert ("pcard back" in _page(app)) == (choice != "Check")
         _click(app, "See how it ended" if choice == "Check" else "Continue")
     assert app.session_state["step_idx"] == 19
     assert _page(app).count("pcard back") == 0  # everyone's cards are up
@@ -130,6 +133,177 @@ def test_custom_size_matches_the_pros_raise_total(app):
     app.number_input(key="custom_bb").set_value(11.5).run()
     app.button(key="act_CUSTOM").click().run()
     assert _logged() == [(15, "RAISE", "EXACT_MATCH", "none")]
+
+
+def test_feedback_gives_both_sizes_as_a_share_of_the_pot(app):
+    _go(app, 13)
+    _click(app, "Bet 2 BB")  # the pro bet 1.5 BB into 6 BB
+    assert app.success[0].value == (
+        "**Same play as Hero, close in size.** You bet 2 BB (33% of the pot). "
+        "In this hand, Hero bet 1.5 BB (25% of the pot)."
+    )
+
+
+def test_ranges_appear_only_after_answering(app):
+    assert "What they play this way" not in _page(app)
+    _click(app, "Fold")
+    page = _page(app)
+    assert "What they play this way" in page
+    assert "No similar spots" in page  # the only hand on file is the one being played
+
+
+def test_bet_sizes_are_shown_next_to_mine(app, tmp_path):
+    for i in range(2, 42):
+        (tmp_path / "phh" / f"h{i}.phh").write_text(HAND.replace("'h1'", f"'h{i}'"), encoding="utf-8")
+    index_phh_directory(tmp_path / "phh", db_path=tmp_path / "data" / "corpus_index.duckdb")
+    _go(app, 13)
+    _click(app, "Bet 6 BB")
+    assert "small **100%** · medium **0%** · big **0%**. You bet 100%, Hero bet 25%." in _page(app)
+    page = _page(app)
+    assert "<td>25%</td>" in page  # the usual size
+    assert "</i>100%" in page and " of 40" not in page  # enough hands for a percentage
+
+    _go(app, 10)
+    _click(app, "Raise to 2 BB")
+    assert "usually to **3 BB**. You raised to 2 BB, Hero raised to 3 BB." in _page(app)
+
+    _go(app, 18)
+    _click(app, "Check")
+    assert "When they" not in _page(app)  # nobody bet here
+
+
+@pytest.mark.parametrize("others, expected", [(9, "9 of 9"), (10, "</i>100%")])
+def test_small_rows_show_counts_instead_of_percentages(app, tmp_path, others, expected):
+    for i in range(2, 2 + others):
+        (tmp_path / "phh" / f"h{i}.phh").write_text(HAND.replace("'h1'", f"'h{i}'"), encoding="utf-8")
+    index_phh_directory(tmp_path / "phh", db_path=tmp_path / "data" / "corpus_index.duckdb")
+    _go(app, 13)
+    _click(app, "Bet 6 BB")
+    page = _page(app)
+    assert expected in page
+    assert "The hand you're playing is not counted." in page
+    assert ("</i>100%" in page) == (others >= 10)
+
+
+def test_watch_a_hand_from_the_table_and_come_back(app, tmp_path):
+    with_river = HAND.replace("'p1 cc', 'p2 cc',\n]", "'p1 cc', 'p2 cc', 'd db 3h', 'p1 cc', 'p2 cc',\n]")
+    assert with_river != HAND
+    for i in range(2, 12):
+        text = with_river.replace("'h1'", f"'h{i}'")
+        (tmp_path / "phh" / f"h{i}.phh").write_text(text, encoding="utf-8")
+    index_phh_directory(tmp_path / "phh", db_path=tmp_path / "data" / "corpus_index.duckdb")
+    st.cache_data.clear()
+    _go(app, 13)
+    _click(app, "Bet 6 BB")
+    before = (_page(app), _logged())
+    assert sum(b.label.startswith("A♠ K♠ on") for b in app.button) == 8
+    _click(app, "Show all 10")
+    assert sum(b.label.startswith("A♠ K♠ on") for b in app.button) == 10
+
+    app.button(key="watch_h2_13").click().run()
+    assert "Watching **Hero**'s hand" in _page(app) and "CO, BTN fold" in _page(app)
+    _click(app, "Jump to the move")
+    assert "This is the move counted in the table." in app.info[0].value
+    while "Next" in _labels(app):
+        _click(app, "Next")
+    assert "Hero (SB) wins the pot" in app.success[0].value
+    _click(app, "Back to my hand")
+    assert (_page(app), _logged()) == before
+    picker = next(b for b in app.selectbox if b.label == "They held")
+    assert picker.value == "Top pair" and picker.proto.set_value  # the browser is told what to show
+
+    # Its cards were shown, so it no longer counts as a test.
+    app.selectbox(key="hand_id").set_value("h2").run()
+    _click(app, "Fold")
+    assert _logged() == before[1]
+
+
+def test_big_bets_can_be_listed_across_hands(app, tmp_path):
+    for i in range(2, 44):
+        text = HAND.replace("'h1'", f"'h{i}'")
+        if i < 5:  # three of them bet 6, 7.5 and 9 BB into 6 BB instead of 1.5
+            size = {2: 600, 3: 750, 4: 900}[i]
+            text = text.replace("'p1 cbr 150', 'p2 cbr 450', 'p1 cbr 1150', 'p2 cc'", f"'p1 cbr {size}', 'p2 cc'")
+        (tmp_path / "phh" / f"h{i}.phh").write_text(text, encoding="utf-8")
+    index_phh_directory(tmp_path / "phh", db_path=tmp_path / "data" / "corpus_index.duckdb")
+    _go(app, 13)
+    _click(app, "Bet 2 BB")
+    picker = next(b for b in app.selectbox if b.label == "They held")
+    assert picker.options[-1] == "All big bets (3)"
+    picker.set_value("big").run()
+    assert not app.exception
+    sizes = [b.label.rsplit(" · ")[-1] for b in app.button if b.label.startswith("A♠ K♠ on")]
+    assert sizes == ["150%", "125%", "100%"]
+    app.button(key="watch_h4_13").click().run()
+    _click(app, "Back to my hand")
+    assert next(b for b in app.selectbox if b.label == "They held").value == "big"
+
+
+def test_preflop_practice_deals_folds_and_moves_on(app, tmp_path):
+    no_flop = HAND.split("'p1 cbr 300'")[0].replace("'h1'", "'h2'") + "'p1 cbr 300', 'p2 f',\n]\n"
+    (tmp_path / "phh" / "h2.phh").write_text(no_flop, encoding="utf-8")
+    index_phh_directory(tmp_path / "phh", db_path=tmp_path / "data" / "corpus_index.duckdb")
+    st.cache_data.clear()
+    app.run()
+    assert app.selectbox(key="hand_id").options == ["h1"]  # whole hands need a flop
+    app.segmented_control(key="practice").set_value("Preflop").run()
+    assert not app.exception
+    assert app.selectbox(key="hand_id").options == ["h1", "h2"]
+
+    app.selectbox(key="hand_id").set_value("h2").run()
+    app.selectbox(key="hero_seat").set_value(3).run()
+    _click(app, "Fold")
+    assert "Same play as c" in app.success[0].value
+    assert next(b for b in app.button if b.label == "Next hand").proto.type == "primary"
+    _click(app, "See how it ended")
+    _click(app, "Next hand")
+    app.selectbox(key="hand_id").set_value("h1").run()
+    app.selectbox(key="hero_seat").set_value(1).run()
+    _click(app, "Raise to 3 BB")
+    assert "Play the flop" in _labels(app)
+    _click(app, "Play the flop")
+    assert app.session_state["step_idx"] == 13
+
+    app.segmented_control(key="practice").set_value("Whole hands").run()
+    assert not app.exception and app.session_state["hand_id"] == "h1"
+
+
+def test_editing_the_range_code_while_running_does_not_crash(app, tmp_path):
+    """A running app must not reuse cached spots built by an older version of the code."""
+    shutil.copy(ROOT / "app.py", tmp_path)
+    shutil.copytree(ROOT / "core", tmp_path / "core")
+    (tmp_path / "phh" / "h2.phh").write_text(HAND.replace("'h1'", "'h2'"), encoding="utf-8")
+    index_phh_directory(tmp_path / "phh", db_path=tmp_path / "data" / "corpus_index.duckdb")
+    script = """
+import os, sys, time
+from pathlib import Path
+from streamlit.testing.v1 import AppTest
+
+def answer():
+    at = AppTest.from_file(str(Path("app.py").resolve()), default_timeout=60).run()
+    at.selectbox(key="hero_seat").set_value(1).run()
+    at.slider(key="step_slider").set_value(13).run()
+    next(b for b in at.button if b.label == "Check").click().run()
+    assert any("Matched on" in c.value for c in at.caption), at.exception
+    assert not at.exception, at.exception
+
+answer()
+path = Path("core/ranges.py")
+code = path.read_text()
+new = code.replace("    hole: tuple[str, ...] = ()", "    added: int\\n    hole: tuple[str, ...] = ()")
+new = new.replace("hole=tuple(holes[seat]),", "added=1, hole=tuple(holes[seat]),")
+new = new.replace("board_state(list(s.board))", "(s.added, board_state(list(s.board)))")
+assert new.count("added") == 3
+path.write_text(new)
+os.utime(path, (time.time() + 5, time.time() + 5))
+for name in [m for m in sys.modules if m.startswith("core")]:
+    del sys.modules[name]  # what Streamlit does when it notices an edit
+answer()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], cwd=tmp_path, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr[-1500:]
 
 
 def test_no_decision_buttons_when_it_is_not_my_turn(app):
@@ -197,11 +371,14 @@ def test_play_as_pluribus_puts_me_in_its_seat(app):
     assert app.session_state["hero_seat"] == 2
     assert app.session_state["step_idx"] == 11
     assert "**Pluribus**" in _page(app)
+    _click(app, "Fold")
+    assert "You folded, Pluribus continued" in app.warning[0].value
+    assert "the pro" not in _page(app)  # Pluribus is an AI, not a pro
 
 
 def test_leaks_page_uses_plain_words(app):
     _click(app, "Fold")
-    assert {m.label: m.value for m in app.metric}["Matched the pro"] == "0%"
+    assert {m.label: m.value for m in app.metric}["Matched the original play"] == "0%"
     assert "PASSIVE_OVERFOLD" not in _page(app)
 
 

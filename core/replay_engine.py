@@ -42,6 +42,12 @@ class ReplayStep:
         return self.committed + self.stack_before
 
 
+def share_of_pot(step: ReplayStep, amount: float) -> float:
+    """Size of a bet or raise to `amount`: chips on top of the call, over the pot after calling."""
+    pot = step.pot_before + max(0.0, step.facing - step.committed)
+    return (amount - step.facing) / pot if pot > 0 else 0.0
+
+
 @dataclass(frozen=True)
 class DivergenceResult:
     label: str
