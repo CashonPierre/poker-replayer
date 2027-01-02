@@ -44,6 +44,7 @@ from core.ranges import (
     bet_sizes,
     describe_spots,
     grid_hands,
+    same_betting,
     similar_spots,
     size_split,
     winning_seats,
@@ -727,6 +728,7 @@ def _texture_text(bucket: str) -> str:
 
 def _open_spot(hand_id: str, seat: int) -> None:
     st.session_state["watch"] = None
+    st.session_state["left_at"] = None
     st.session_state["hand_id"] = hand_id
     st.session_state["hero_seat"] = seat
     st.session_state["step_idx"] = None  # the page starts at the hero's first decision
@@ -748,6 +750,36 @@ def _deal_next_hand(rows: list[dict[str, Any]], play_as: str) -> None:
 def _go_to_step(step_idx: int) -> None:
     st.session_state["step_idx"] = step_idx
     st.session_state["feedback"] = None
+
+
+def _current_spot() -> tuple[str, int, int]:
+    return tuple(st.session_state[k] for k in ("hand_id", "hero_seat", "step_idx"))
+
+
+def _previous_answer(hand_ids: set[str]) -> tuple[str, int, int] | None:
+    """The answer given before the one on screen, or the latest one if none is on screen."""
+    spots = list(st.session_state.get("answers", {}))
+    if st.session_state.get("feedback") and _current_spot() in spots:
+        spots = spots[: spots.index(_current_spot())]
+    return next((s for s in reversed(spots) if s[0] in hand_ids), None)
+
+
+def _show_spot(spot: tuple[str, int, int], feedback: dict[str, Any] | None) -> None:
+    for key, value in zip(("hand_id", "hero_seat", "step_idx"), spot):
+        st.session_state[key] = value
+    st.session_state["feedback"] = feedback
+
+
+def _look_back(spot: tuple[str, int, int]) -> None:
+    """Reopen an earlier answer, remembering where the hero left off."""
+    if not st.session_state.get("left_at"):
+        st.session_state["left_at"] = (_current_spot(), st.session_state["feedback"])
+    _show_spot(spot, st.session_state["answers"][spot])
+
+
+def _stop_looking_back() -> None:
+    _show_spot(*st.session_state["left_at"])
+    st.session_state["left_at"] = None
 
 
 def _on_hand_or_seat_change() -> None:
@@ -869,6 +901,10 @@ def _decide(
         "row_id": row_id,
         "revealed": False,
     }
+    answers = st.session_state.setdefault("answers", {})
+    spot = (*seen_key, step.index)
+    answers.pop(spot, None)  # a retry moves to the end, so the order stays the order played
+    answers[spot] = st.session_state["feedback"]
 
 
 def _reveal_cards(seen_key: tuple[str, int], last_step: int) -> None:
@@ -1010,13 +1046,19 @@ def _size_line(
     return f"{text} {', '.join(told)}." if told else text
 
 
-def _render_strength_table(spots: list[Spot], my_strength: str, names: dict[str, str]) -> None:
-    """One row per hand strength: how often each action was chosen, and with which hands."""
+def _render_strength_table(
+    spots: list[Spot], my_strength: str, names: dict[str, str], exact: set[Spot]
+) -> None:
+    """
+    One row per hand strength: how often each action was chosen, and with which hands.
+    Hands in `exact` are highlighted.
+    """
 
     def examples(group: list[Spot], action: str) -> str:
         counts = Counter(s.cards for s in group if s.action == action)
         ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
-        return ", ".join(cards for cards, _ in ranked)
+        marked = {s.cards for s in group if s.action == action and s in exact}
+        return ", ".join(f"<mark>{c}</mark>" if c in marked else c for c, _ in ranked)
 
     def rate(count: int, total: int) -> str:
         if total < MIN_ROW_FOR_PERCENT:
@@ -1024,7 +1066,18 @@ def _render_strength_table(spots: list[Spot], my_strength: str, names: dict[str,
         share = f"{count / total:.0%}"
         return f'<div class="sbar"><i><b style="width:{share}"></b></i>{share}</div>'
 
-    size_help = f"The middle size, as a share of the pot. Blank with fewer than {MIN_SIZES}."
+    def usual_size(group: list[Spot]) -> str:
+        sizes = bet_sizes(group)
+        if sizes:
+            return f"{median(sizes):.0%}"
+        # Too few to call any size usual, so show what there is: the smallest and the largest.
+        few = sorted(s.size for s in group if s.size is not None)
+        return " to ".join(dict.fromkeys(f"{x:.0%}" for x in (few[:1] + few[-1:])))
+
+    size_help = (
+        "The middle size, as a share of the pot. "
+        f"With fewer than {MIN_SIZES} bets: the smallest and the largest."
+    )
     head = ["They held", "Times", *names.values()]
     head_html = "".join(f"<th>{h}</th>" for h in head)
     head_html += f'<th title="{size_help}">Usual size</th>'
@@ -1033,13 +1086,17 @@ def _render_strength_table(spots: list[Spot], my_strength: str, names: dict[str,
     rows = []
     for strength in STRENGTHS:
         group = [s for s in spots if s.strength == strength]
-        if not group:
-            continue
         mine = strength == my_strength
-        sizes = bet_sizes(group)
+        if not group:
+            if mine:
+                rows.append(
+                    f'<tr class="mine"><td>{strength} (you)</td><td>0</td>'
+                    f'<td colspan="{2 * len(names) + 1}">Nobody else held this in a similar spot</td></tr>'
+                )
+            continue
         cells = [strength + (" (you)" if mine else ""), str(len(group))]
         cells += [rate(sum(s.action == a for s in group), len(group)) for a in names]
-        cells.append(f"{median(sizes):.0%}" if sizes else "")
+        cells.append(usual_size(group))
         html = "".join(f"<td>{c}</td>" for c in cells)
         html += "".join(f'<td class="hands">{examples(group, a)}</td>' for a in names)
         rows.append(f"<tr{' class=mine' if mine else ''}>{html}</tr>")
@@ -1053,6 +1110,8 @@ def _render_strength_table(spots: list[Spot], my_strength: str, names: dict[str,
           .stab tr:last-child td {{ border-bottom:0; }}
           .stab th {{ font-weight:400; opacity:.7; background:rgba(128,128,128,.08); }}
           .stab td.hands {{ white-space:normal; min-width:80px; }}
+          .stab mark {{ background:rgba(37,99,235,.2); color:inherit; border-radius:4px;
+                        padding:1px 4px; }}
           .stab tr.mine td {{ font-weight:600; background:rgba(250,204,21,.14); }}
           .sbar {{ display:flex; align-items:center; gap:6px; }}
           .sbar i {{ width:28px; height:6px; border-radius:3px; overflow:hidden;
@@ -1065,7 +1124,7 @@ def _render_strength_table(spots: list[Spot], my_strength: str, names: dict[str,
     )
 
 
-def _render_hands_behind(spots: list[Spot], names: dict[str, str]) -> None:
+def _render_hands_behind(spots: list[Spot], mine: Spot, names: dict[str, str]) -> None:
     """The real hands behind the table, since a hand's strength depends on its board."""
     ranked = sorted(spots, key=lambda s: (STRENGTHS.index(s.strength), s.action, s.cards))
     with st.expander("See each hand with its board"):
@@ -1077,6 +1136,7 @@ def _render_hands_behind(spots: list[Spot], names: dict[str, str]) -> None:
                     "Board": pretty_cards("".join(s.board)),
                     "Played": names[s.action],
                     "Size": s.size,
+                    "Bet like yours": same_betting(s, mine),
                     "Player": s.player,
                     "Hand ID": s.hand_id,
                 }
@@ -1089,7 +1149,9 @@ def _render_hands_behind(spots: list[Spot], names: dict[str, str]) -> None:
         )
 
 
-def _render_watch_picker(spots: list[Spot], mine: Spot, names: dict[str, str]) -> None:
+def _render_watch_picker(
+    spots: list[Spot], mine: Spot, names: dict[str, str], exact: set[Spot]
+) -> None:
     """A button for each hand in one row of the table, or each big bet, to watch how it was played."""
     rows = [x for x in STRENGTHS if any(s.strength == x for s in spots)]
     big = [s for s in spots if s.size is not None and s.size > BIG_BET]
@@ -1122,6 +1184,7 @@ def _render_watch_picker(spots: list[Spot], mine: Spot, names: dict[str, str]) -
                 st.button(
                     f"{hole} on {board}" + (f" · {s.size:.0%}" if s.size is not None else ""),
                     key=f"watch_{s.hand_id}_{s.step_index}",
+                    icon=":material/star:" if s in exact else None,
                     on_click=_watch_hand, args=(s, row_key),
                 )
             if len(shown) < len(group):
@@ -1260,14 +1323,26 @@ def render_ranges(
     if step.street == "PREFLOP":
         _render_preflop_grid(spots, mine.cards, names)
     else:
-        _render_strength_table(spots, mine.strength, names)
+        same = {s for s in spots if same_betting(s, mine)}
+        exact = set() if len(same) == len(spots) else same  # marking every hand would say nothing
+        if exact:
+            st.markdown(
+                f":blue-background[Highlighted]: {len(same)} of {len(spots)} hands were bet exactly "
+                "like yours after the flop, move for move. Sizes may differ."
+            )
+        elif same:
+            st.markdown("All of these were bet exactly like yours after the flop. Sizes may differ.")
+        else:
+            st.markdown("None of these were bet exactly like yours after the flop.")
+        _render_strength_table(spots, mine.strength, names, exact)
         st.caption(
             "Each hand is rated on its own board, so 77 can be a full house in one hand "
             "and a weaker pair in another. Sizes are a share of the pot: small is up to "
-            f"{SMALL_BET:.0%}, big is over {BIG_BET:.0%}."
+            f"{SMALL_BET:.0%}, big is over {BIG_BET:.0%}. Rows with fewer than {MIN_SIZES} bets show "
+            "the smallest and largest size instead of the usual one."
         )
-        _render_watch_picker(spots, mine, names)
-        _render_hands_behind(spots, names)
+        _render_watch_picker(spots, mine, names, exact)
+        _render_hands_behind(spots, mine, names)
 
 
 def render_play_tab(rows: list[dict[str, Any]], play_as: str, session_id: str) -> None:
@@ -1346,6 +1421,16 @@ def render_play_tab(rows: list[dict[str, Any]], play_as: str, session_id: str) -
             on_click=_deal_next_hand, args=(rows, play_as),
         )
 
+    looking_back = bool(st.session_state.get("left_at"))
+    earlier = _previous_answer({r["hand_id"] for r in rows})
+
+    def previous_answer_button() -> None:
+        if earlier is not None:
+            st.button(
+                "Previous answer", key="previous_answer", shortcut="B", type="tertiary",
+                icon=":material/undo:", on_click=_look_back, args=(earlier,),
+            )
+
     problem = st.session_state.pop("problem", None)
     if problem:
         st.error(problem)
@@ -1359,22 +1444,33 @@ def render_play_tab(rows: list[dict[str, Any]], play_as: str, session_id: str) -
             and (following is None or steps[following].street != "PREFLOP")
         )
         next_first = preflop_done or step_idx == last_step
-        look = {} if next_first else {"type": "primary", "shortcut": "Enter"}
+        look = {"type": "primary", "shortcut": "Enter"}
+        if next_first:  # Enter belongs to "Next hand" here
+            look = {"shortcut": "E" if following is None else "P"}
+        if looking_back:
+            st.caption("You are looking back at an earlier answer. Your place is kept.")
         with st.container(horizontal=True, key="after_decision"):
-            if next_first:
-                next_hand_button(primary=True)
-            if following is not None:
+            if looking_back:
                 st.button(
-                    "Play the flop" if preflop_done else "Continue", key="continue",
-                    on_click=_go_to_step, args=(following,), **look,
+                    "Return to where I was", key="return", type="primary", shortcut="Enter",
+                    on_click=_stop_looking_back,
                 )
-            elif step_idx < last_step:
-                st.button(
-                    "See how it ended", key="continue",
-                    on_click=_go_to_step, args=(last_step,), **look,
-                )
-            if not next_first:
-                next_hand_button(primary=False)
+            else:
+                if next_first:
+                    next_hand_button(primary=True)
+                if following is not None:
+                    st.button(
+                        "Play the flop" if preflop_done else "Continue", key="continue",
+                        on_click=_go_to_step, args=(following,), **look,
+                    )
+                elif step_idx < last_step:
+                    st.button(
+                        "See how it ended", key="continue",
+                        on_click=_go_to_step, args=(last_step,), **look,
+                    )
+                if not next_first:
+                    next_hand_button(primary=False)
+            previous_answer_button()
             if not reveal_all_holes:
                 st.button(
                     "Show all cards", key="reveal", type="tertiary",
@@ -1386,6 +1482,7 @@ def render_play_tab(rows: list[dict[str, Any]], play_as: str, session_id: str) -
         if st.session_state["seen_steps"][seen_key] > step_idx:
             st.caption("You have already seen this answer, so this attempt won't count.")
         _render_choices(step, (hand, step, hero_seat, position, session_id))
+        previous_answer_button()
     else:
         with st.container(horizontal=True, key="after_decision"):
             if following is not None:
@@ -1394,7 +1491,10 @@ def render_play_tab(rows: list[dict[str, Any]], play_as: str, session_id: str) -
                     on_click=_go_to_step, args=(following,),
                 )
             next_hand_button(primary=following is None)
+            previous_answer_button()
 
+    if looking_back:  # stepping through the hand from here would lose the hero's place
+        return
     with st.expander("Step through the hand"):
         st.session_state["step_slider"] = step_idx
         st.slider("Step", 0, last_step, key="step_slider", on_change=_on_slider_change)

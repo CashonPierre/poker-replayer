@@ -15,6 +15,7 @@ from core.ranges import (
     describe_spots,
     grid_hands,
     hand_strength,
+    same_betting,
     similar_spots,
     size_split,
     split_cards,
@@ -140,6 +141,38 @@ def test_similar_spots_widen_only_when_needed_and_skip_the_same_hand():
 
     found, how = similar_spots(bet, pool[2:])  # one short of enough on the same flop type
     assert len(found) == 2 * MIN_SAMPLE_POSTFLOP - 1 and how == "same situation, board equally paired and suited"
+
+
+def test_path_and_line_are_told_from_the_players_side():
+    spots = _spots()
+    assert [s.path for s in spots[3:]] == [("",), ("tx",), ("mxtb",)]
+    assert spots[0].path == () and spots[5].line == ()
+    turn = replace(spots[4], street="TURN", path=("txmbtc", ""))
+    assert turn.line == ("m",)
+    assert replace(turn, path=("txmbtbmc", "txmx", "tx")).line == ("t", "")
+
+
+def test_earlier_betting_is_matched_before_the_board():
+    mine = replace(_spots()[4], street="TURN", path=("txmx", "tx"))
+    n = MIN_SAMPLE_POSTFLOP
+    other_line = [replace(mine, hand_id=f"a{i}", path=("txmbtc", "tx")) for i in range(n)]
+    other_board = [
+        replace(mine, hand_id=f"b{i}", board=tuple(split_cards("KcKs2s7s"))) for i in range(n)
+    ]
+    found, how = similar_spots(mine, [*other_line, *other_board])
+    assert found == other_board
+    assert how == "same situation, same betting on earlier streets, any board"
+
+    found, how = similar_spots(mine, [*other_line, *other_board[1:]])  # too few with that betting
+    assert found == other_line and how.endswith("(earlier betting may differ)")
+
+
+def test_same_betting_needs_every_move_but_not_the_size():
+    mine = replace(_spots()[4], street="TURN", path=("txmbtc", "tx"), size=0.3)
+    assert same_betting(mine, replace(mine, hand_id="x", cards="AA", size=1.0))
+    raised = replace(mine, path=("tbmbtc", "tx"))
+    assert raised.line == mine.line and not same_betting(mine, raised)
+    assert not same_betting(mine, replace(mine, raiser=False))
 
 
 def test_turn_card_must_match_too():

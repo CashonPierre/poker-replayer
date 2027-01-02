@@ -172,7 +172,17 @@ class Spot:
     flop_type: str
     hole: tuple[str, ...] = ()
     board: tuple[str, ...] = ()
+    # Every move after the flop up to this decision, one entry per street. Each move is who
+    # ("m" this player, "t" someone else) and what (x check, b bet or raise, c call, f fold).
+    path: tuple[str, ...] = ()
     size: float | None = None  # bets and raises: preflop total in chips, postflop share of the pot
+
+    @property
+    def line(self) -> tuple[str, ...]:
+        """Who made the last bet on each earlier street: "m", "t", or "" when it was checked through."""
+        return tuple(
+            "" if "b" not in street else street[street.rindex("b") - 1] for street in self.path[:-1]
+        )
 
     @property
     def high_card(self) -> str:
@@ -191,11 +201,13 @@ def describe_spots(
     raises, opener, last_raiser = 0, "", None
     entered: set[int] = set()
     limped = False
+    moves: list[list[tuple[int, str]]] = []  # (seat, move), one list per postflop street
 
     for s in steps:
         if s.action_type == "DEAL_BOARD":
             board += split_cards(s.raw_action.removeprefix("d db "))
             raises = 0
+            moves.append([])
             continue
         if s.action_type not in DECISION_ACTIONS:
             continue
@@ -224,9 +236,17 @@ def describe_spots(
                     flop_type="" if preflop else hand["flop_bucket"],
                     hole=tuple(holes[seat]),
                     board=tuple(board),
+                    path=tuple(
+                        "".join(("m" if who == seat else "t") + what for who, what in street)
+                        for street in moves
+                    ),
                     size=None if not aggressive else s.amount if preflop else share_of_pot(s, s.amount),
                 )
             )
+        if not preflop:
+            facing_bet = s.facing > s.committed
+            what = "b" if aggressive else "f" if s.action_type == "FOLD" else "c" if facing_bet else "x"
+            moves[-1].append((seat, what))
         if s.action_type == "FOLD":
             live.discard(seat)
         elif aggressive:
@@ -255,16 +275,7 @@ def _levels(spot: Spot) -> list[tuple[str, Any]]:
     core = lambda s: (s.street, s.raises, s.in_position, s.heads_up)  # noqa: E731
     base = lambda s: (*core(s), s.pot_type, s.raiser)  # noqa: E731
     board = lambda s: board_state(list(s.board))  # noqa: E731
-    later = spot.street != "FLOP"
-    return [
-        (
-            "same situation, same flop type" + (", and a similar board since" if later else ""),
-            lambda s: (*base(s), s.flop_type, board(s)),
-        ),
-        (
-            "same situation, similar high card, board equally paired and suited",
-            lambda s: (*base(s), s.high_card, board(s)),
-        ),
+    any_board = [
         ("same situation, board equally paired and suited", lambda s: (*base(s), board(s))),
         (
             "same street and position, board equally paired and suited, any pot",
@@ -272,6 +283,41 @@ def _levels(spot: Spot) -> list[tuple[str, Any]]:
         ),
         ("same street and position only, any board", core),
     ]
+    if spot.street == "FLOP":
+        return [
+            ("same situation, same flop type", lambda s: (*base(s), s.flop_type, board(s))),
+            (
+                "same situation, similar high card, board equally paired and suited",
+                lambda s: (*base(s), s.high_card, board(s)),
+            ),
+            *any_board,
+        ]
+    # How the hand was bet so far says more about what everyone holds than the exact board does,
+    # so the board is loosened first and the betting is given up last.
+    bet = "same situation, same betting on earlier streets"
+    return [
+        (
+            f"{bet}, same flop type and a similar board since",
+            lambda s: (*base(s), s.line, s.flop_type, board(s)),
+        ),
+        (
+            f"{bet}, similar high card, board equally paired and suited",
+            lambda s: (*base(s), s.line, s.high_card, board(s)),
+        ),
+        (f"{bet}, board equally paired and suited", lambda s: (*base(s), s.line, board(s))),
+        (f"{bet}, any board", lambda s: (*base(s), s.line)),
+        (
+            "same street and position, same betting on earlier streets, any pot, any board",
+            lambda s: (*core(s), s.line),
+        ),
+        *((f"{text} (earlier betting may differ)", key) for text, key in any_board),
+    ]
+
+
+def same_betting(a: Spot, b: Spot) -> bool:
+    """Same pot type and roles, and the same moves after the flop. Bet sizes may differ."""
+    key = lambda s: (s.path, s.pot_type, s.raiser, s.in_position, s.heads_up)  # noqa: E731
+    return key(a) == key(b)
 
 
 def similar_spots(spot: Spot, pool: Iterable[Spot]) -> tuple[list[Spot], str]:

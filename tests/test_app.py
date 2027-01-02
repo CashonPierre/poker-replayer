@@ -218,6 +218,44 @@ def test_watch_a_hand_from_the_table_and_come_back(app, tmp_path):
     assert _logged() == before[1]
 
 
+def test_few_bets_show_their_range_and_my_row_is_never_missing(app, tmp_path):
+    for i, size in ((2, 150), (3, 600)):
+        text = HAND.replace("'h1'", f"'h{i}'").replace("AsKs", "QsJs")  # queen high, not top pair
+        text = text.replace("'p1 cbr 150', 'p2 cbr 450', 'p1 cbr 1150', 'p2 cc'", f"'p1 cbr {size}', 'p2 cc'")
+        (tmp_path / "phh" / f"h{i}.phh").write_text(text, encoding="utf-8")
+    index_phh_directory(tmp_path / "phh", db_path=tmp_path / "data" / "corpus_index.duckdb")
+    st.cache_data.clear()
+    _go(app, 13)
+    _click(app, "Bet 6 BB")
+    page = _page(app)
+    assert "<td>25% to 100%</td>" in page
+    assert "<td>Top pair (you)</td><td>0</td>" in page and "Nobody else held this" in page
+
+
+def test_hands_bet_exactly_like_mine_are_highlighted(app, tmp_path):
+    for i in range(2, 44):
+        text = HAND.replace("'h1'", f"'h{i}'")
+        if i < 5:  # same last bettor on the flop, but without the raises
+            text = text.replace("'p1 cbr 150', 'p2 cbr 450', 'p1 cbr 1150', 'p2 cc'", "'p1 cbr 150', 'p2 cc'")
+            text = text.replace("AsKs", "AhKh")
+        (tmp_path / "phh" / f"h{i}.phh").write_text(text, encoding="utf-8")
+    index_phh_directory(tmp_path / "phh", db_path=tmp_path / "data" / "corpus_index.duckdb")
+    st.cache_data.clear()
+    _go(app, 18)
+    _click(app, "Check")
+    assert "39 of 42 hands were bet exactly like yours" in _page(app)
+    assert "<mark>AKs</mark>" in _page(app)
+    picker = next(b for b in app.selectbox if b.label == "They held")
+    assert picker.value == "Top pair"
+    starred = [b.label for b in app.button if b.label.startswith("A") and " on " in b.label and b.icon]
+    assert starred and all(label.startswith("A♠") for label in starred)
+
+    _go(app, 13)
+    _click(app, "Check")
+    assert "All of these were bet exactly like yours" in _page(app)
+    assert "<mark>" not in _page(app)
+
+
 def test_big_bets_can_be_listed_across_hands(app, tmp_path):
     for i in range(2, 44):
         text = HAND.replace("'h1'", f"'h{i}'")
@@ -255,12 +293,13 @@ def test_preflop_practice_deals_folds_and_moves_on(app, tmp_path):
     _click(app, "Fold")
     assert "Same play as c" in app.success[0].value
     assert next(b for b in app.button if b.label == "Next hand").proto.type == "primary"
+    assert _by_label(app.button, "See how it ended").proto.shortcut.lower() == "e"
     _click(app, "See how it ended")
     _click(app, "Next hand")
     app.selectbox(key="hand_id").set_value("h1").run()
     app.selectbox(key="hero_seat").set_value(1).run()
     _click(app, "Raise to 3 BB")
-    assert "Play the flop" in _labels(app)
+    assert _by_label(app.button, "Play the flop").proto.shortcut.lower() == "p"
     _click(app, "Play the flop")
     assert app.session_state["step_idx"] == 13
 
@@ -304,6 +343,48 @@ answer()
         [sys.executable, "-c", script], cwd=tmp_path, capture_output=True, text=True
     )
     assert result.returncode == 0, result.stderr[-1500:]
+
+
+def test_look_back_at_earlier_answers_and_return(app):
+    assert "Previous answer" not in _labels(app)
+    _click(app, "Raise to 3 BB")
+    assert "Previous answer" not in _labels(app)  # the only answer is already on screen
+    first = app.success[0].value
+    _click(app, "Continue")
+    assert _by_label(app.button, "Previous answer").proto.shortcut.lower() == "b"
+
+    _click(app, "Previous answer")
+    assert app.session_state["step_idx"] == 10
+    assert app.success[0].value == first
+    assert "What they play this way" in _page(app)
+    assert "9♣" not in _page(app)
+    assert not {"Continue", "Next hand", "Previous answer"} & set(_labels(app))
+    _click(app, "Return to where I was")
+    assert app.session_state["step_idx"] == 13
+    _click(app, "Check")
+    assert [row[0] for row in _logged()] == [10, 13]  # looking back keeps the next spot fair
+
+    _click(app, "Previous answer")  # from one answer to the one before
+    assert app.session_state["step_idx"] == 10
+    _click(app, "Return to where I was")
+    assert app.session_state["step_idx"] == 13
+    assert app.warning
+    assert len(_logged()) == 2
+
+
+def test_look_back_after_dealing_the_next_hand(app):
+    _click(app, "Raise to 3 BB")
+    _click(app, "Next hand")
+    app.selectbox(key="hero_seat").set_value(2).run()
+    _click(app, "Previous answer")
+    assert app.session_state["hero_seat"] == 1
+    _click(app, "Show all cards")
+    _click(app, "Return to where I was")
+    assert app.session_state["hero_seat"] == 2
+    assert app.session_state["step_idx"] == 11
+    _click(app, "Previous answer")
+    app.selectbox(key="hero_seat").set_value(2).run()  # picking a seat ends the look back
+    assert "Return to where I was" not in _labels(app)
 
 
 def test_no_decision_buttons_when_it_is_not_my_turn(app):
